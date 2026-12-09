@@ -3,6 +3,7 @@ export 'package:pdfrx_engine/pdfrx_engine.dart';
 
 export 'src/pdf_document_ref.dart';
 export 'src/pdfrx_flutter.dart';
+export 'src/pdfrx_localizations.dart';
 export 'src/utils/fixed_overscroll_physics.dart';
 export 'src/widgets/layout/facing_pages_layout.dart';
 export 'src/widgets/layout/pdf_fit_mode.dart';
@@ -12,7 +13,7 @@ export 'src/widgets/layout/sequential_pages_layout.dart';
 export 'src/widgets/pdf_paging.dart';
 export 'src/widgets/pdf_text_searcher.dart';
 export 'src/widgets/pdf_image_cache_budget.dart';
-export 'src/widgets/pdf_viewer.dart';
+export 'src/widgets/pdf_viewer.dart' hide invalidateSearchHighlights;
 export 'src/widgets/pdf_viewer_layout_metrics.dart';
 export 'src/widgets/pdf_viewer_params.dart';
 export 'src/widgets/pdf_viewer_scroll_thumb.dart';

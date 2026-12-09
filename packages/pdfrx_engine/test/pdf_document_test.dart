@@ -11,11 +11,15 @@ import 'package:test/test.dart';
 
 import 'utils.dart';
 import 'hebrew_native.dart';
+import 'search_text_native.dart';
 import 'progressive_text_native.dart';
 import 'progressive_loading_native.dart';
+import 'native_encode_pdf.dart';
 import 'reload_pages_native.dart';
 import 'native_open_cleanup.dart';
 import 'font_mapper_native.dart';
+import 'native_missing_fonts.dart';
+import 'native_save.dart';
 
 final testPdfFile = File('../pdfrx/example/viewer/assets/hello.pdf');
 final multiPageTestPdfFile = File('../pdfrx/test/assets/multipage40.pdf');
@@ -107,11 +111,15 @@ void main() {
   });
 
   registerHebrewNativeTests();
+  registerSearchTextNativeTests();
   registerProgressiveTextNativeTests();
   registerProgressiveLoadingNativeTests();
+  registerNativeEncodePdfTests();
   registerReloadPagesNativeTests();
   registerNativeOpenCleanupTests();
   registerFontMapperNativeTests();
+  registerNativeMissingFontTests();
+  registerNativeSaveTests();
   setUp(() => pdfrxInitialize(tmpPath: tmpRoot.path));
 
   test('PdfDocument.openFile', () async => await testDocument(await PdfDocument.openFile(testPdfFile.path)));

@@ -370,6 +370,9 @@ class _Page implements PdfPage {
   Future<String?> loadTextOnly() async => (await loadText())?.fullText;
 
   @override
+  Future<List<PdfPageImageObject>> loadImages() async => const [];
+
+  @override
   Future<PdfPageRawText?> loadText() async => null;
   @override
   Future<PdfImage?> render({

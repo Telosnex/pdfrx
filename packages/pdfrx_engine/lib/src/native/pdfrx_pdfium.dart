@@ -17,10 +17,12 @@ import 'package:synchronized/extension.dart';
 
 import '../font_environment.dart';
 import '../pdf_annotation.dart';
+import '../pdf_dark_mode_tone_curve.dart';
 import '../pdf_datetime.dart';
 import '../pdf_dest.dart';
 import '../pdf_document.dart';
 import '../pdf_document_event.dart';
+import '../pdf_document_save.dart';
 import '../pdf_exception.dart';
 import '../pdf_font_query.dart';
 import '../pdf_hebrew_text_normalizer.dart';
@@ -28,20 +30,27 @@ import '../pdf_image.dart';
 import '../pdf_link.dart';
 import '../pdf_outline_node.dart';
 import '../pdf_page.dart';
+import '../pdf_page_image_object.dart';
 import '../pdf_page_proxies.dart';
 import '../pdf_page_status_change.dart';
 import '../pdf_permissions.dart';
 import '../pdf_rect.dart';
+import '../pdf_structure.dart';
 import '../pdf_text.dart';
+import '../pdf_text_formatter.dart';
 import '../pdfrx.dart';
+import '../pdfrx_cooperative_task.dart';
 import '../pdfrx_entry_functions.dart';
 import '../utils/shuffle_in_place.dart';
 import 'pdf_file_cache.dart';
 import 'pdf_font_source.dart';
 import 'pdfium.dart';
 import 'pdfium_file_access.dart';
+import 'pdfium_file_write.dart';
 import 'worker.dart';
 import 'resource_lifetime.dart';
+
+part 'pdfium_structure.dart';
 
 String? _fontCachePath;
 List<String> _fontPaths = const [];
@@ -119,11 +128,60 @@ Future<void> _reloadFontFiles() async {
   }, (fontCachePath: _fontCachePath, fontPaths: _fontPaths));
 }
 
-/// Retrieve and clear the last missing fonts from the worker-side font mapper.
-Future<List<PdfFontQuery>> _getAndClearMissingFonts() async {
-  return await BackgroundWorker.compute((params) {
-    return _fontMapper?.getAndClearMissingFonts() ?? const <PdfFontQuery>[];
-  }, null);
+// Only the synchronous PDFium call currently running on this isolate owns this scope.
+// Cooperative render tasks restore it between slices, so reports cannot cross documents.
+_MissingFonts? _activeMissingFonts;
+
+class _MissingFonts {
+  _MissingFonts({this.documentAddress});
+  final int? documentAddress;
+  int? pageNumber;
+  final _fonts = <int?, Map<(String, int, bool, PdfFontCharset, int), PdfFontQuery>>{};
+
+  void add(PdfFontQuery query) {
+    (_fonts[pageNumber] ??= {})[(query.face, query.weight, query.isItalic, query.charset, query.pitchFamily)] = query;
+  }
+
+  void addAll(_MissingFonts other) {
+    for (final entry in other._fonts.entries) {
+      (_fonts[entry.key] ??= {}).addAll(entry.value);
+    }
+  }
+
+  bool get isEmpty => _fonts.isEmpty;
+
+  List<PdfFontQuery> get fonts => List.unmodifiable({for (final fonts in _fonts.values) ...fonts}.values);
+
+  Map<int, List<PdfFontQuery>> get fontsByPage => Map.unmodifiable({
+    for (final entry in _fonts.entries)
+      if (entry.key != null) entry.key!: List<PdfFontQuery>.unmodifiable(entry.value.values),
+  });
+
+  R run<R>(R Function() callback) {
+    final previous = _activeMissingFonts;
+    _activeMissingFonts = this;
+    try {
+      return callback();
+    } finally {
+      _activeMissingFonts = previous;
+    }
+  }
+}
+
+class _WithMissingFonts<R> {
+  _WithMissingFonts(this.value, this.missingFonts);
+  final R value;
+  final _MissingFonts missingFonts;
+}
+
+_WithMissingFonts<R> _captureMissingFonts<R>(R Function() callback, {int? documentAddress}) {
+  final fonts = _MissingFonts(documentAddress: documentAddress);
+  return _WithMissingFonts(fonts.run(callback), fonts);
+}
+
+pdfium_bindings.FPDF_PAGE _loadPageForFontReport(pdfium_bindings.FPDF_DOCUMENT document, int pageIndex) {
+  _activeMissingFonts?.pageNumber = _activeMissingFonts?.documentAddress == document.address ? pageIndex + 1 : null;
+  return pdfium.FPDF_LoadPage(document, pageIndex);
 }
 
 class _PdfFontMapper {
@@ -135,7 +193,6 @@ class _PdfFontMapper {
 
   Pointer<pdfium_bindings.FPDF_SYSFONTINFO> get sysFontInfo => _sysFontInfo;
 
-  final _missingFonts = <String, PdfFontQuery>{};
   final _cachedFonts = <String, _CachedFont>{};
   final _mappedFonts = <int, _CachedFont>{};
   final _aliases = <String, String>{};
@@ -224,12 +281,6 @@ class _PdfFontMapper {
     calloc.free(_sysFontInfo);
   }
 
-  List<PdfFontQuery> getAndClearMissingFonts() {
-    final fonts = _missingFonts.values.toList();
-    _missingFonts.clear();
-    return fonts;
-  }
-
   void addFontFiles({required String? fontCachePath, required List<String> fontPaths}) {
     _sources.prune();
     final cachePath = fontCachePath;
@@ -290,7 +341,6 @@ class _PdfFontMapper {
   void addFontData({required String face, required Uint8List data, String? resolvedFace}) {
     final font = _CachedFont(face: face, resolvedFace: resolvedFace, source: _sources.fromData(data), charset: null);
     _addCachedFont(font);
-    _missingFonts.remove(face);
   }
 
   void addFontFile({required String face, required String filePath, String? resolvedFace}) {
@@ -305,7 +355,6 @@ class _PdfFontMapper {
     for (final fontName in fontNames) {
       _addCachedFont(_CachedFont(face: fontName, resolvedFace: fontName, source: source, charset: null));
     }
-    _missingFonts.remove(face);
   }
 
   void _addCachedFont(_CachedFont font) {
@@ -325,7 +374,6 @@ class _PdfFontMapper {
   void clear() {
     _cachedFonts.clear();
     _aliases.clear();
-    _missingFonts.clear();
   }
 
   static final _fontNamesToIgnore = {'Symbol', 'ZapfDingbats'};
@@ -350,12 +398,14 @@ class _PdfFontMapper {
     }
 
     if (!_fontNamesToIgnore.contains(faceName)) {
-      _missingFonts[faceName] = PdfFontQuery(
-        face: faceName,
-        weight: weight,
-        isItalic: italic != 0,
-        charset: PdfFontCharset.fromPdfiumCharsetId(charset),
-        pitchFamily: pitchFamily,
+      _activeMissingFonts?.add(
+        PdfFontQuery(
+          face: faceName,
+          weight: weight,
+          isItalic: italic != 0,
+          charset: PdfFontCharset.fromPdfiumCharsetId(charset),
+          pitchFamily: pitchFamily,
+        ),
       );
     }
     return nullptr;
@@ -445,7 +495,7 @@ class _CachedFont {
 ///
 /// `doc` is the address of the loaded `FPDF_DOCUMENT` (0 on failure) and `error` is the `FPDF_GetLastError` value
 /// captured right after a failed load (0 on success).
-typedef _PdfLoadResult = ({int doc, int error});
+typedef _PdfLoadResult = ({int doc, int error, _MissingFonts missingFonts});
 
 /// Maximum number of times [_pdfLoadResult] runs a failing load to obtain a meaningful error code.
 const _maxPdfLoadAttemptsForErrorCode = 3;
@@ -460,16 +510,19 @@ const _maxPdfLoadAttemptsForErrorCode = 3;
 /// TLS access) that reset the thread's last-error to 0. Since 0 (`FPDF_ERR_SUCCESS`) is never a valid outcome of a
 /// failed load, the load is simply retried a few times until a meaningful code is obtained.
 _PdfLoadResult _pdfLoadResult(pdfium_bindings.FPDF_DOCUMENT Function() load) {
-  for (var attempt = 0; attempt < _maxPdfLoadAttemptsForErrorCode; attempt++) {
-    final doc = load();
-    if (doc != nullptr) return (doc: doc.address, error: pdfium_bindings.FPDF_ERR_SUCCESS);
-    final error = pdfium.FPDF_GetLastError();
-    if (error != pdfium_bindings.FPDF_ERR_SUCCESS) return (doc: 0, error: error);
-  }
-  return (doc: 0, error: pdfium_bindings.FPDF_ERR_UNKNOWN);
+  final fonts = _MissingFonts();
+  return fonts.run(() {
+    for (var attempt = 0; attempt < _maxPdfLoadAttemptsForErrorCode; attempt++) {
+      final doc = load();
+      if (doc != nullptr) return (doc: doc.address, error: pdfium_bindings.FPDF_ERR_SUCCESS, missingFonts: fonts);
+      final error = pdfium.FPDF_GetLastError();
+      if (error != pdfium_bindings.FPDF_ERR_SUCCESS) return (doc: 0, error: error, missingFonts: fonts);
+    }
+    return (doc: 0, error: pdfium_bindings.FPDF_ERR_UNKNOWN, missingFonts: fonts);
+  });
 }
 
-class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions {
+class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions, PdfrxCooperativeTaskRunner {
   PdfrxEntryFunctionsImpl();
 
   @override
@@ -483,6 +536,31 @@ class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions {
   @override
   Future<R> compute<M, R>(FutureOr<R> Function(M message) callback, M message) async {
     return await BackgroundWorker.compute(callback, message);
+  }
+
+  @override
+  Future<R> computeCooperativeTask<M, R>(
+    BackgroundWorkerTask<R> Function(M message, int? nativeDocumentHandle) createTask,
+    M message, {
+    PdfDocument? document,
+    BackgroundWorkerPriority? priority,
+  }) async {
+    final pdfiumDocument = switch (document) {
+      null => null,
+      final _PdfDocumentPdfium document => document,
+      _ => throw ArgumentError.value(document, 'document', 'Not a PDFium document'),
+    };
+    Future<R> compute() async {
+      final result = await BackgroundWorker.computeTask(
+        (params) => _CooperativeTask(params.createTask(params.message, params.document), params.document),
+        (createTask: createTask, message: message, document: pdfiumDocument?.document.address),
+        priority: priority,
+      );
+      pdfiumDocument?._notifyMissingFonts(result.missingFonts);
+      return result.value;
+    }
+
+    return pdfiumDocument == null ? compute() : pdfiumDocument._lifetime.use(compute);
   }
 
   @override
@@ -500,7 +578,7 @@ class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions {
     }
     final asset = await Pdfrx.loadAsset!(name);
     return await _openData(
-      asset.buffer.asUint8List(),
+      asset.buffer.asUint8List(asset.offsetInBytes, asset.lengthInBytes),
       'asset:$name',
       passwordProvider: passwordProvider,
       firstAttemptByEmptyPassword: firstAttemptByEmptyPassword,
@@ -574,9 +652,7 @@ class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions {
           size = data.length - position;
           if (size < 0) return -1;
         }
-        for (var i = 0; i < size; i++) {
-          buffer[i] = data[position + i];
-        }
+        buffer.setRange(0, size, data, position);
         return size;
       },
       fileSize: data.length,
@@ -733,6 +809,7 @@ class PdfrxEntryFunctionsImpl implements PdfrxEntryFunctions {
       if (result.doc != 0) {
         return _PdfDocumentPdfium.fromPdfDocument(
           pdfium_bindings.FPDF_DOCUMENT.fromAddress(result.doc),
+          initialMissingFonts: result.missingFonts,
           sourceName: sourceName,
           useProgressiveLoading: useProgressiveLoading,
           disposeCallback: disposeCallback,
@@ -896,7 +973,7 @@ extension _FpdfUtf8StringExt on String {
 typedef _PageMeasurement = ({int pageIndex, double width, double height, int rotation, double bbLeft, double bbBottom});
 typedef _PageMeasurements = ({List<_PageMeasurement> pages, int totalPageCount});
 
-class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
+class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, PdfDocumentStreamingSaver {
   final pdfium_bindings.FPDF_DOCUMENT document;
   final void Function()? disposeCallback;
   final int securityHandlerRevision;
@@ -907,6 +984,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
   // Opening a document can produce both a load-complete event and a missing-font event before callers can subscribe.
   // Retain both so late subscribers do not have to race document creation.
   final subject = ReplaySubject<PdfDocumentEvent>(maxSize: 2);
+  _MissingFonts? _openingMissingFonts = _MissingFonts();
 
   @override
   bool get isEncrypted => securityHandlerRevision != -1;
@@ -931,6 +1009,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
     required String sourceName,
     required bool useProgressiveLoading,
     required void Function()? disposeCallback,
+    _MissingFonts? initialMissingFonts,
   }) async {
     if (doc == nullptr) {
       throw const PdfException('Failed to load PDF document.');
@@ -939,32 +1018,36 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
     var formHandleAddress = 0;
     var formInfoAddress = 0;
     try {
-      final result = await BackgroundWorker.computeWithArena((arena, docAddress) {
-        final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(docAddress);
-        Pointer<pdfium_bindings.FPDF_FORMFILLINFO> formInfo = nullptr;
-        pdfium_bindings.FPDF_FORMHANDLE formHandle = nullptr;
-        try {
-          final permissions = pdfium.FPDF_GetDocPermissions(doc);
-          final securityHandlerRevision = pdfium.FPDF_GetSecurityHandlerRevision(doc);
-
-          formInfo = calloc<pdfium_bindings.FPDF_FORMFILLINFO>();
-          formInfo.ref.version = 1;
-          formHandle = pdfium.FPDFDOC_InitFormFillEnvironment(doc, formInfo);
-          return (
-            permissions: permissions,
-            securityHandlerRevision: securityHandlerRevision,
-            formHandle: formHandle.address,
-            formInfo: formInfo.address,
-          );
-        } catch (e) {
+      final captured = await BackgroundWorker.computeWithArena(
+        (arena, docAddress) => _captureMissingFonts(() {
+          final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(docAddress);
+          Pointer<pdfium_bindings.FPDF_FORMFILLINFO> formInfo = nullptr;
+          pdfium_bindings.FPDF_FORMHANDLE formHandle = nullptr;
           try {
-            if (formHandle != nullptr) pdfium.FPDFDOC_ExitFormFillEnvironment(formHandle);
-          } finally {
-            calloc.free(formInfo);
+            final permissions = pdfium.FPDF_GetDocPermissions(doc);
+            final securityHandlerRevision = pdfium.FPDF_GetSecurityHandlerRevision(doc);
+
+            formInfo = calloc<pdfium_bindings.FPDF_FORMFILLINFO>();
+            formInfo.ref.version = 1;
+            formHandle = pdfium.FPDFDOC_InitFormFillEnvironment(doc, formInfo);
+            return (
+              permissions: permissions,
+              securityHandlerRevision: securityHandlerRevision,
+              formHandle: formHandle.address,
+              formInfo: formInfo.address,
+            );
+          } catch (e) {
+            try {
+              if (formHandle != nullptr) pdfium.FPDFDOC_ExitFormFillEnvironment(formHandle);
+            } finally {
+              calloc.free(formInfo);
+            }
+            rethrow;
           }
-          rethrow;
-        }
-      }, doc.address);
+        }),
+        doc.address,
+      );
+      final result = captured.value;
       formHandleAddress = result.formHandle;
       formInfoAddress = result.formInfo;
 
@@ -980,6 +1063,9 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
         disposeCallback: disposeCallback,
       );
 
+      pdfDoc._openingMissingFonts!.addAll(captured.missingFonts);
+      if (initialMissingFonts != null) pdfDoc._openingMissingFonts!.addAll(initialMissingFonts);
+
       if (useProgressiveLoading) {
         pdfDoc._pages = await pdfDoc._measureFirstPage();
       } else {
@@ -987,9 +1073,10 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
         pdfDoc._notifyDocumentLoadComplete();
       }
       pdfDoc._nativePageCount = pdfDoc._pages.length;
-      // Complete the initial missing-font query before exposing the document. The replaying event stream ensures that
-      // a font manager associated immediately after open receives this event instead of racing it.
-      await pdfDoc._notifyMissingFonts();
+      // Aggregate all opening chunks into one replayable event without scheduling a global drain job.
+      final openingFonts = pdfDoc._openingMissingFonts!;
+      pdfDoc._openingMissingFonts = null;
+      pdfDoc._notifyMissingFonts(openingFonts);
       return pdfDoc;
     } catch (e) {
       try {
@@ -1017,12 +1104,21 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
     }
   }
 
-  /// Notify missing fonts by sending [PdfDocumentMissingFontsEvent].
-  Future<void> _notifyMissingFonts() async {
-    final lastMissingFonts = await _getAndClearMissingFonts();
-    if (!isDisposed && lastMissingFonts.isNotEmpty) {
-      subject.add(PdfDocumentMissingFontsEvent(this, lastMissingFonts));
+  void _notifyMissingFonts(_MissingFonts fonts) {
+    if (isDisposed || fonts.isEmpty) return;
+    final opening = _openingMissingFonts;
+    if (opening != null) {
+      opening.addAll(fonts);
+      return;
     }
+    subject.add(
+      PdfDocumentMissingFontsEvent(
+        this,
+        fonts.fonts,
+        // Native indices do not identify logical slots while pages have unapplied reorder/import/duplicate edits.
+        missingFontsByPage: _hasPageEdits ? const {} : fonts.fontsByPage,
+      ),
+    );
   }
 
   @override
@@ -1295,7 +1391,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
         final pages = <_PageMeasurement>[];
         for (final i in indices) {
           if (i < 0 || i >= pageCount) continue;
-          final page = pdfium.FPDF_LoadPage(doc, i);
+          final page = _loadPageForFontReport(doc, i);
           try {
             final rect = arena<pdfium_bindings.FS_RECTF>();
             pdfium.FPDF_GetPageBoundingBox(page, rect);
@@ -1364,6 +1460,8 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
   var _pageListRevision = 0;
   var _nativePageCount = 0;
   var _hasPageEdits = false;
+  // A native page number can start referring to different content as soon as assembly begins.
+  var _assemblyRevision = 0;
 
   /// Measures logical slots against their original PDFium document and page number.
   Future<void> _measureEditedPages(List<int> requested) async {
@@ -1587,14 +1685,29 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
     M message, {
     BackgroundWorkerPriority? priority,
     List<int>? idleDocuments,
-  }) => _lifetime.use(
-    // Keep lazy parsing, metadata reads and modifications outside the document's live render contexts.
-    () => BackgroundWorker.computeTask((params) => _PdfiumIdleTask(params.callback, params.message, params.documents), (
-      callback: callback,
-      message: message,
-      documents: idleDocuments ?? [document.address],
-    ), priority: priority),
-  );
+    int cancellationAddress = 0,
+  }) => _lifetime.use(() async {
+    // Return the operation's report with its value; never drain another document's worker-global state.
+    final result = await BackgroundWorker.computeTask(
+      (params) => _PdfiumIdleTask(
+        (arena, message) =>
+            _captureMissingFonts(() => params.callback(arena, message), documentAddress: params.document),
+        params.message,
+        params.documents,
+        cancellationAddress: params.cancellationAddress,
+      ),
+      (
+        callback: callback,
+        message: message,
+        documents: idleDocuments ?? [document.address],
+        document: document.address,
+        cancellationAddress: cancellationAddress,
+      ),
+      priority: priority,
+    );
+    _notifyMissingFonts(result.missingFonts);
+    return result.value;
+  });
 
   @override
   Future<void> dispose() {
@@ -1666,10 +1779,10 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
   Future<Uint8List> _encodePdf({required bool incremental, required bool removeSecurity}) async {
     await assemble();
     final byteBuffer = BytesBuilder();
-    return await _computeWithArena((arena, params) {
+    final bytes = await _computeWithArena((arena, params) {
       int write(Pointer<pdfium_bindings.FPDF_FILEWRITE> pThis, Pointer<Void> pData, int size) {
         byteBuffer.add(Pointer<Uint8>.fromAddress(pData.address).asTypedList(size));
-        return size;
+        return 1; // FPDF_FILEWRITE expects a success boolean, including for an empty block.
       }
 
       final nativeWriteCallable = _NativeFileWriteCallable.isolateLocal(write, exceptionalReturn: 0);
@@ -1684,12 +1797,98 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader {
         } else {
           flags = params.incremental ? 1 : 2; // FPDF_INCREMENTAL(1) or FPDF_NO_INCREMENTAL(2)
         }
-        pdfium.FPDF_SaveAsCopy(document, fw, flags);
+        if (pdfium.FPDF_SaveAsCopy(document, fw, flags) == 0) return null;
         return byteBuffer.toBytes();
       } finally {
         nativeWriteCallable.close();
       }
     }, (document: document.address, incremental: incremental, removeSecurity: removeSecurity));
+    // Report failure on the caller isolate so the public exception type is preserved.
+    if (bytes == null) throw const PdfException('Failed to save PDF document.');
+    return bytes;
+  }
+
+  @override
+  Future<int> saveTo(
+    PdfDocumentWriteCallback write, {
+    bool incremental = false,
+    bool removeSecurity = false,
+    PdfDocumentSaveCancellationToken? cancellationToken,
+  }) async {
+    _ensureNotDisposed();
+    cancellationToken?.throwIfCancelled();
+    Directory? directory;
+    RandomAccessFile? spool;
+    try {
+      final size = await _lifetime.use(() async {
+        await assemble();
+        cancellationToken?.throwIfCancelled();
+        final temp = await Directory.systemTemp.createTemp('pdfrx-save-');
+        directory = temp;
+        final file = await File('${temp.path}/output.pdf').open(mode: FileMode.write);
+        spool = file;
+        return _saveToSpool(file, incremental, removeSecurity, cancellationToken);
+      });
+
+      final file = spool!;
+      await file.setPosition(0);
+      var position = 0;
+      while (position < size) {
+        cancellationToken?.throwIfCancelled();
+        final chunk = await file.read(min(pdfDocumentSaveChunkSize, size - position));
+        if (chunk.isEmpty) throw const PdfException('Unexpected end of temporary PDF.');
+        cancellationToken?.throwIfCancelled();
+        final written = await write(chunk, position);
+        if (written != chunk.length) {
+          throw PdfException('PDF write at $position accepted $written of ${chunk.length} bytes.');
+        }
+        position += written;
+      }
+      cancellationToken?.throwIfCancelled();
+      return position;
+    } finally {
+      try {
+        await spool?.close();
+      } finally {
+        await directory?.delete(recursive: true);
+      }
+    }
+  }
+
+  Future<int> _saveToSpool(
+    RandomAccessFile file,
+    bool incremental,
+    bool removeSecurity,
+    PdfDocumentSaveCancellationToken? cancellationToken,
+  ) async {
+    final writer = await PdfiumFileWrite.create((chunk, _) async {
+      await file.writeFrom(chunk);
+      return chunk.length;
+    }, cancellationToken: cancellationToken);
+    try {
+      cancellationToken?.throwIfCancelled();
+      final saved = await _computeWithArena(
+        (arena, params) {
+          final document = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document);
+          final writer = Pointer<pdfium_bindings.FPDF_FILEWRITE>.fromAddress(params.writer);
+          // FPDF_SAVE_NO_SECURITY(3) takes precedence over the incremental flag.
+          final flags = params.removeSecurity ? 3 : (params.incremental ? 1 : 2);
+          return pdfium.FPDF_SaveAsCopy(document, writer, flags) != 0;
+        },
+        (
+          document: document.address,
+          writer: writer.fileWrite,
+          incremental: incremental,
+          removeSecurity: removeSecurity,
+        ),
+      );
+      writer.throwIfFailed();
+      cancellationToken?.throwIfCancelled();
+      if (!saved) throw const PdfException('Failed to save PDF document.');
+      return writer.bytesWritten;
+    } finally {
+      writer.dispose();
+    }
   }
 
   @override
@@ -1748,6 +1947,7 @@ class _DocumentPageArranger with ShuffleItemsInPlaceMixin {
       return false;
     }
 
+    document._assemblyRevision++;
     await NativeResourceLifetime.useAll(
       sources.map((source) => source._lifetime),
       () => document._computeWithArena(
@@ -1761,7 +1961,7 @@ class _DocumentPageArranger with ShuffleItemsInPlaceMixin {
           for (var i = 0; i < params.length; i++) {
             final rotation = params.rotations[i];
             if (rotation == null) continue;
-            final page = pdfium.FPDF_LoadPage(arranger.document, i);
+            final page = _loadPageForFontReport(arranger.document, i);
             pdfium.FPDFPage_SetRotation(page, rotation);
             pdfium.FPDF_ClosePage(page);
           }
@@ -1831,7 +2031,9 @@ class _DocumentPageArranger with ShuffleItemsInPlaceMixin {
   }
 }
 
-class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
+class _PdfPagePdfium extends PdfPage
+    with PdfPageLinkCache
+    implements PdfPageSearchTextSource, PdfPageCancelableTextSource, PdfPageStructTreeSource {
   @override
   final _PdfDocumentPdfium document;
   @override
@@ -1862,7 +2064,17 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
     required this.bbLeft,
     required this.bbBottom,
     required this.isLoaded,
-  });
+  }) : _assemblyRevision = document._assemblyRevision;
+
+  final int _assemblyRevision;
+
+  bool get _canReadPageObjects {
+    if (document.isDisposed || !isLoaded || _assemblyRevision != document._assemblyRevision) return false;
+    final pages = document.pages;
+    if (pageNumber <= pages.length && identical(pages[pageNumber - 1].unwrap<_PdfPagePdfium>(), this)) return true;
+    // Before assembly, a moved page still reads its original native slot.
+    return document._hasPageEdits && pages.any((page) => identical(page.unwrap<_PdfPagePdfium>(), this));
+  }
 
   @override
   Future<PdfImage?> render({
@@ -1891,15 +2103,17 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
     fullHeight ??= this.height;
     width ??= fullWidth.toInt();
     height ??= fullHeight.toInt();
-    backgroundColor ??= 0xffffffff; // white background
-    const rgbaSize = 4;
+    final invert = (flags & PdfPageRenderFlags.invertColors) != 0;
+    final dark = (flags & PdfPageRenderFlags.darkMode) != 0 && !invert;
+    final curve = dark ? PdfDarkModeToneCurve.current : null;
+    final backdrop = backgroundColor ?? curve?.paperColor ?? (invert ? 0xff000000 : 0xffffffff);
     Pointer<Uint8> buffer = nullptr;
     try {
       final bufferAddress = await using((arena) async {
         final cancelFlag = arena<Bool>();
         ct?.attach(cancelFlag);
         try {
-          if (cancelFlag.value || document.isDisposed) return 0;
+          if (cancelFlag.value || document.isDisposed) return _WithMissingFonts(0, _MissingFonts());
           return await document._lifetime.use(
             () => BackgroundWorker.computeTask(
               _PdfiumRenderTask.new,
@@ -1912,10 +2126,13 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
                 height: height!,
                 fullWidth: fullWidth!.toInt(),
                 fullHeight: fullHeight!.toInt(),
-                backgroundColor: backgroundColor!,
+                backgroundColor: invert ? backdrop ^ 0x00ffffff : backdrop,
+                curve: curve,
+                invert: invert,
                 rotation: rotationOverride != null ? ((rotationOverride.index - rotation.index + 4) & 3) : 0,
                 annotationRenderingMode: annotationRenderingMode,
                 flags: flags & 0xffff, // Ensure flags are within 16-bit range
+                premultipliedAlpha: (flags & PdfPageRenderFlags.premultipliedAlpha) != 0,
                 formHandle: document.formHandle.address,
                 formInfo: document.formInfo.address,
                 cancelFlag: cancelFlag.address,
@@ -1936,29 +2153,16 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
         }
       });
 
-      document._notifyMissingFonts();
+      document._notifyMissingFonts(bufferAddress.missingFonts);
 
-      if (bufferAddress == 0) {
+      if (bufferAddress.value == 0) {
         return null;
       }
 
-      buffer = Pointer<Uint8>.fromAddress(bufferAddress);
+      buffer = Pointer<Uint8>.fromAddress(bufferAddress.value);
       if (ct?.isCanceled == true) return null;
       final resultBuffer = buffer;
       buffer = nullptr;
-
-      if ((flags & PdfPageRenderFlags.premultipliedAlpha) != 0) {
-        final count = width * height;
-        for (var i = 0; i < count; i++) {
-          final b = resultBuffer[i * rgbaSize];
-          final g = resultBuffer[i * rgbaSize + 1];
-          final r = resultBuffer[i * rgbaSize + 2];
-          final a = resultBuffer[i * rgbaSize + 3];
-          resultBuffer[i * rgbaSize] = b * a ~/ 255;
-          resultBuffer[i * rgbaSize + 1] = g * a ~/ 255;
-          resultBuffer[i * rgbaSize + 2] = r * a ~/ 255;
-        }
-      }
 
       return _PdfImagePdfium._(width: width, height: height, buffer: resultBuffer);
     } catch (e) {
@@ -1972,50 +2176,265 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
   PdfPageRenderCancellationTokenPdfium createCancellationToken() => PdfPageRenderCancellationTokenPdfium(this);
 
   @override
-  Future<PdfPageRawText?> loadText() async {
+  Future<PdfPageRawText?> loadText() => _loadText((raw) => raw);
+
+  @override
+  Future<String?> loadSearchTextUncached() => _loadText(PdfTextFormatter.formatSearchText);
+
+  @override
+  Future<PdfPageStructTree?> loadStructTree({PdfStructDetail detail = PdfStructDetail.textAndRects}) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available');
+    final tree = await document._computeWithArena(_extractPageStructure, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      detail: detail,
+      left: bbLeft,
+      bottom: bbBottom,
+    ));
+    if (!_canReadPageObjects) throw StateError('Page is no longer available');
+    return tree;
+  }
+
+  @override
+  Future<PdfPageRawText?> loadTextWithCancellation(PdfPageRenderCancellationToken cancellationToken) =>
+      _loadText((raw) => raw, cancellationToken: cancellationToken);
+
+  Future<T?> _loadText<T>(
+    T Function(PdfPageRawText raw) transform, {
+    PdfPageRenderCancellationToken? cancellationToken,
+  }) async {
     if (document.isDisposed || !isLoaded) return null;
-    return await document._computeWithArena(
-      (arena, params) {
-        final doubleSize = sizeOf<Double>();
-        final rectBuffer = arena<Double>(4);
-        final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.docHandle);
-        final page = pdfium.FPDF_LoadPage(doc, params.pageNumber - 1);
-        final textPage = pdfium.FPDFText_LoadPage(page);
-        try {
-          final charCount = pdfium.FPDFText_CountChars(textPage);
-          final sb = StringBuffer();
-          final charRects = <PdfRect>[];
-          for (var i = 0; i < charCount; i++) {
-            sb.writeCharCode(pdfium.FPDFText_GetUnicode(textPage, i));
-            pdfium.FPDFText_GetCharBox(
-              textPage,
-              i,
-              rectBuffer, // L
-              rectBuffer.offset(doubleSize * 2), // R
-              rectBuffer.offset(doubleSize * 3), // B
-              rectBuffer.offset(doubleSize), // T
-            );
-            charRects.add(_rectFromLTRBBuffer(rectBuffer, params.bbLeft, params.bbBottom));
+    if (cancellationToken != null && cancellationToken is! PdfPageRenderCancellationTokenPdfium) {
+      throw ArgumentError(
+        'cancellationToken must be created by PdfPage.createCancellationToken().',
+        'cancellationToken',
+      );
+    }
+    final token = cancellationToken as PdfPageRenderCancellationTokenPdfium?;
+    if (token != null && !identical(token.page, this)) {
+      throw ArgumentError('Cancellation token belongs to another page', 'cancellationToken');
+    }
+    if (token?.isCanceled == true) return null;
+    final flag = token == null ? nullptr.cast<Bool>() : calloc<Bool>();
+    token?.attach(flag);
+    try {
+      return await document._computeWithArena(
+        (arena, params) {
+          if (params.cancellationAddress != 0 && Pointer<Bool>.fromAddress(params.cancellationAddress).value) {
+            return null;
           }
-          final raw = PdfPageRawText(sb.toString(), charRects);
-          // On the worker, so the reordering does not cost the UI isolate.
-          return params.normalizeHebrew
-              ? PdfHebrewTextNormalizer.normalize(raw, decodeLegacyEncoding: params.decodeLegacyHebrew)
-              : raw;
-        } finally {
-          pdfium.FPDFText_ClosePage(textPage);
-          pdfium.FPDF_ClosePage(page);
+          final doubleSize = sizeOf<Double>();
+          final rectBuffer = arena<Double>(4);
+          final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.docHandle);
+          final page = _loadPageForFontReport(doc, params.pageNumber - 1);
+          final textPage = pdfium.FPDFText_LoadPage(page);
+          try {
+            final charCount = pdfium.FPDFText_CountChars(textPage);
+            final sb = StringBuffer();
+            final charRects = <PdfRect>[];
+            for (var i = 0; i < charCount; i++) {
+              sb.writeCharCode(pdfium.FPDFText_GetUnicode(textPage, i));
+              pdfium.FPDFText_GetCharBox(
+                textPage,
+                i,
+                rectBuffer, // L
+                rectBuffer.offset(doubleSize * 2), // R
+                rectBuffer.offset(doubleSize * 3), // B
+                rectBuffer.offset(doubleSize), // T
+              );
+              charRects.add(_rectFromLTRBBuffer(rectBuffer, params.bbLeft, params.bbBottom));
+            }
+            final raw = PdfPageRawText(sb.toString(), charRects);
+            // On the worker, so the reordering does not cost the UI isolate.
+            final normalized = params.normalizeHebrew
+                ? PdfHebrewTextNormalizer.normalize(raw, decodeLegacyEncoding: params.decodeLegacyHebrew)
+                : raw;
+            return params.transform(normalized);
+          } finally {
+            pdfium.FPDFText_ClosePage(textPage);
+            pdfium.FPDF_ClosePage(page);
+          }
+        },
+        (
+          docHandle: document.document.address,
+          pageNumber: pageNumber,
+          bbLeft: bbLeft,
+          bbBottom: bbBottom,
+          normalizeHebrew: Pdfrx.normalizeHebrewText,
+          decodeLegacyHebrew: Pdfrx.decodeLegacyHebrewText,
+          transform: transform,
+          cancellationAddress: flag.address,
+        ),
+        cancellationAddress: flag.address,
+      );
+    } finally {
+      token?.detach(flag);
+      if (token != null) calloc.free(flag);
+    }
+  }
+
+  @override
+  Future<List<PdfPageImageObject>> loadImages() async {
+    if (!_canReadPageObjects) return const [];
+    final infos = await document._computeWithArena(_collectImageObjects, (
+      docHandle: document.document.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+    ));
+    if (!_canReadPageObjects) return const [];
+    return List.unmodifiable([
+      for (final info in infos)
+        _PdfPageImageObjectPdfium._(
+          page: this,
+          path: info.path,
+          bounds: PdfRect(info.left, info.top, info.right, info.bottom),
+          width: info.width,
+          height: info.height,
+        ),
+    ]);
+  }
+
+  /// Maximum nesting of form XObjects visited by [loadImages]; deeper content is ignored.
+  static const _maxImageFormDepth = 32;
+
+  /// Collects the image objects of a page, including the ones inside form XObjects, on the worker isolate.
+  static List<_ImageObjectInfo> _collectImageObjects(Arena arena, _ImageObjectsParams params) {
+    final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.docHandle);
+    final page = pdfium.FPDF_LoadPage(doc, params.pageNumber - 1);
+    if (page == nullptr) return const [];
+    try {
+      final walker = (
+        quad: arena<pdfium_bindings.FS_QUADPOINTSF>(),
+        sizes: arena<UnsignedInt>(2),
+        matrix: arena<pdfium_bindings.FS_MATRIX>(),
+        infos: <_ImageObjectInfo>[],
+      );
+      final count = pdfium.FPDFPage_CountObjects(page);
+      for (var i = 0; i < count; i++) {
+        _collectImageObject(walker, pdfium.FPDFPage_GetObject(page, i), [i], const [], params);
+      }
+      return walker.infos;
+    } finally {
+      pdfium.FPDF_ClosePage(page);
+    }
+  }
+
+  /// Visits [obj]. [formMatrices] are the matrices of the enclosing form objects, innermost first.
+  static void _collectImageObject(
+    _ImageObjectWalker walker,
+    pdfium_bindings.FPDF_PAGEOBJECT obj,
+    List<int> path,
+    List<List<double>> formMatrices,
+    _ImageObjectsParams params,
+  ) {
+    if (obj == nullptr) return;
+    switch (pdfium.FPDFPageObj_GetType(obj)) {
+      case pdfium_bindings.FPDF_PAGEOBJ_IMAGE:
+        final quad = walker.quad;
+        final sizes = walker.sizes;
+        if (pdfium.FPDFImageObj_GetImagePixelSize(obj, sizes, sizes.offset(sizeOf<UnsignedInt>())) == 0) return;
+        if (sizes[0] == 0 || sizes[1] == 0) return;
+        if (pdfium.FPDFPageObj_GetRotatedBounds(obj, quad) == 0) return;
+        var left = double.infinity, bottom = double.infinity, right = -double.infinity, top = -double.infinity;
+        for (final (x0, y0) in [
+          (quad.ref.x1, quad.ref.y1),
+          (quad.ref.x2, quad.ref.y2),
+          (quad.ref.x3, quad.ref.y3),
+          (quad.ref.x4, quad.ref.y4),
+        ]) {
+          var x = x0, y = y0;
+          for (final m in formMatrices) {
+            (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+          }
+          left = min(left, x);
+          right = max(right, x);
+          bottom = min(bottom, y);
+          top = max(top, y);
         }
-      },
-      (
-        docHandle: document.document.address,
-        pageNumber: pageNumber,
-        bbLeft: bbLeft,
-        bbBottom: bbBottom,
-        normalizeHebrew: Pdfrx.normalizeHebrewText,
-        decodeLegacyHebrew: Pdfrx.decodeLegacyHebrewText,
-      ),
-    );
+        walker.infos.add((
+          path: path,
+          left: left - params.bbLeft,
+          top: top - params.bbBottom,
+          right: right - params.bbLeft,
+          bottom: bottom - params.bbBottom,
+          width: sizes[0],
+          height: sizes[1],
+        ));
+      case pdfium_bindings.FPDF_PAGEOBJ_FORM:
+        if (path.length >= _maxImageFormDepth) return;
+        final m = walker.matrix;
+        if (pdfium.FPDFPageObj_GetMatrix(obj, m) == 0) return;
+        final matrix = [m.ref.a, m.ref.b, m.ref.c, m.ref.d, m.ref.e, m.ref.f];
+        final count = pdfium.FPDFFormObj_CountObjects(obj);
+        for (var i = 0; i < count; i++) {
+          _collectImageObject(
+            walker,
+            pdfium.FPDFFormObj_GetObject(obj, i),
+            [...path, i],
+            [matrix, ...formMatrices],
+            params,
+          );
+        }
+    }
+  }
+
+  /// Finds the object [path] points to, or [nullptr] if the page content no longer has it.
+  static pdfium_bindings.FPDF_PAGEOBJECT _imageObjectAt(pdfium_bindings.FPDF_PAGE page, List<int> path) {
+    var obj = pdfium.FPDFPage_GetObject(page, path.first);
+    for (final index in path.skip(1)) {
+      if (obj == nullptr || pdfium.FPDFPageObj_GetType(obj) != pdfium_bindings.FPDF_PAGEOBJ_FORM) return nullptr;
+      obj = pdfium.FPDFFormObj_GetObject(obj, index);
+    }
+    return obj;
+  }
+
+  /// Decodes an image object at its native resolution on the worker isolate.
+  ///
+  /// The pixels are copied out tightly packed and the PDFium bitmap is destroyed before returning.
+  static _RawImageData? _decodeImageObject(Arena arena, _DecodeImageParams params) {
+    final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.docHandle);
+    final page = pdfium.FPDF_LoadPage(doc, params.pageNumber - 1);
+    if (page == nullptr) return null;
+    try {
+      final obj = _imageObjectAt(page, params.path);
+      if (obj == nullptr || pdfium.FPDFPageObj_GetType(obj) != pdfium_bindings.FPDF_PAGEOBJ_IMAGE) return null;
+      final sizes = arena<UnsignedInt>(2);
+      if (pdfium.FPDFImageObj_GetImagePixelSize(obj, sizes, sizes.offset(sizeOf<UnsignedInt>())) == 0 ||
+          sizes[0] != params.width ||
+          sizes[1] != params.height) {
+        return null; // The page content changed.
+      }
+      final bitmap = pdfium.FPDFImageObj_GetBitmap(obj);
+      if (bitmap == nullptr) return null;
+      try {
+        final format = switch (pdfium.FPDFBitmap_GetFormat(bitmap)) {
+          pdfium_bindings.FPDFBitmap_Gray => PdfPixelFormat.gray,
+          pdfium_bindings.FPDFBitmap_BGR => PdfPixelFormat.bgr,
+          pdfium_bindings.FPDFBitmap_BGRx => PdfPixelFormat.bgrx,
+          pdfium_bindings.FPDFBitmap_BGRA => PdfPixelFormat.bgra,
+          pdfium_bindings.FPDFBitmap_BGRA_Premul => PdfPixelFormat.bgraPremul,
+          _ => null,
+        };
+        final width = pdfium.FPDFBitmap_GetWidth(bitmap);
+        final height = pdfium.FPDFBitmap_GetHeight(bitmap);
+        final stride = pdfium.FPDFBitmap_GetStride(bitmap);
+        final buffer = pdfium.FPDFBitmap_GetBuffer(bitmap);
+        if (format == null || buffer == nullptr || width <= 0 || height <= 0) return null;
+        final rowBytes = width * format.bytesPerPixel;
+        if (stride < rowBytes) return null;
+        final source = buffer.cast<Uint8>().asTypedList(stride * height);
+        final pixels = Uint8List(rowBytes * height);
+        for (var y = 0; y < height; y++) {
+          pixels.setRange(y * rowBytes, (y + 1) * rowBytes, source, y * stride);
+        }
+        return (width: width, height: height, format: format, pixels: pixels);
+      } finally {
+        pdfium.FPDFBitmap_Destroy(bitmap);
+      }
+    } finally {
+      pdfium.FPDF_ClosePage(page);
+    }
   }
 
   @override
@@ -2060,7 +2479,7 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
           pdfium_bindings.FPDF_PAGELINK linkPage = nullptr;
           try {
             final document = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document);
-            page = pdfium.FPDF_LoadPage(document, params.pageNumber - 1);
+            page = _loadPageForFontReport(document, params.pageNumber - 1);
             textPage = pdfium.FPDFText_LoadPage(page);
             if (textPage == nullptr) return [];
             linkPage = pdfium.FPDFLink_LoadWebLinks(textPage);
@@ -2135,7 +2554,7 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
       ? []
       : await document._computeWithArena((arena, params) {
           final document = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document);
-          final page = pdfium.FPDF_LoadPage(document, params.pageNumber - 1);
+          final page = _loadPageForFontReport(document, params.pageNumber - 1);
           try {
             final count = pdfium.FPDFPage_GetAnnotCount(page);
             final rectf = arena<pdfium_bindings.FS_RECTF>();
@@ -2224,7 +2643,76 @@ class _PdfPagePdfium extends PdfPage with PdfPageLinkCache {
   }
 }
 
+typedef _ImageObjectsParams = ({int docHandle, int pageNumber, double bbLeft, double bbBottom});
+
+typedef _ImageObjectInfo = ({
+  List<int> path,
+  double left,
+  double top,
+  double right,
+  double bottom,
+  int width,
+  int height,
+});
+
+typedef _ImageObjectWalker = ({
+  Pointer<pdfium_bindings.FS_QUADPOINTSF> quad,
+  Pointer<UnsignedInt> sizes,
+  Pointer<pdfium_bindings.FS_MATRIX> matrix,
+  List<_ImageObjectInfo> infos,
+});
+
+typedef _DecodeImageParams = ({int docHandle, int pageNumber, List<int> path, int width, int height});
+
+typedef _RawImageData = ({int width, int height, PdfPixelFormat format, Uint8List pixels});
+
+/// [PdfPageImageObject] of the PDFium backend.
+///
+/// The object is identified by its index path (through nested form objects) because the native page is loaded and
+/// closed for every worker call.
+class _PdfPageImageObjectPdfium implements PdfPageImageObject {
+  _PdfPageImageObjectPdfium._({
+    required this.page,
+    required this.path,
+    required this.bounds,
+    required this.width,
+    required this.height,
+  });
+
+  @override
+  final _PdfPagePdfium page;
+
+  /// Index of the object in the page, followed by its index in each enclosing form object.
+  final List<int> path;
+
+  @override
+  final PdfRect bounds;
+
+  @override
+  final int width;
+
+  @override
+  final int height;
+
+  @override
+  Future<PdfRawImage?> loadImage() async {
+    final document = page.document;
+    if (!page._canReadPageObjects) return null;
+    final data = await document._computeWithArena(_PdfPagePdfium._decodeImageObject, (
+      docHandle: document.document.address,
+      pageNumber: page.pageNumber,
+      path: path,
+      width: width,
+      height: height,
+    ));
+    if (data == null || !page._canReadPageObjects) return null;
+    return PdfRawImage.create(data.pixels, width: data.width, height: data.height, format: data.format);
+  }
+}
+
 typedef _PdfiumRenderParams = ({
+  PdfDarkModeToneCurve? curve,
+  bool invert,
   int document,
   int pageNumber,
   int x,
@@ -2237,6 +2725,7 @@ typedef _PdfiumRenderParams = ({
   int rotation,
   PdfAnnotationRenderingMode annotationRenderingMode,
   int flags,
+  bool premultipliedAlpha,
   int formHandle,
   int formInfo,
   int cancelFlag,
@@ -2248,14 +2737,18 @@ Future<R> _computeWithIdlePdfium<M, R>(R Function(M message) callback, M message
 );
 
 class _PdfiumIdleTask<M, R> extends BackgroundWorkerTask<R> {
-  _PdfiumIdleTask(this.callback, this.message, this.documents);
+  _PdfiumIdleTask(this.callback, this.message, this.documents, {this.cancellationAddress = 0});
   final R Function(Arena arena, M message) callback;
   final M message;
   final List<int>? documents;
+  final int cancellationAddress;
   late R _result;
 
   @override
-  bool get isReady => !_PdfiumRenderTask._activePages.any((page) => documents?.contains(page.$1) ?? true);
+  bool get isCanceled => cancellationAddress != 0 && Pointer<Bool>.fromAddress(cancellationAddress).value;
+
+  @override
+  bool get isReady => isCanceled || !_PdfiumRenderTask._activePages.any((page) => documents?.contains(page.$1) ?? true);
 
   @override
   bool run() {
@@ -2270,9 +2763,35 @@ class _PdfiumIdleTask<M, R> extends BackgroundWorkerTask<R> {
   void dispose() {}
 }
 
-class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
-  _PdfiumRenderTask(this.params);
+/// Runs a caller's task only while no progressive render is paused on its document (or on any document).
+class _CooperativeTask<R> extends BackgroundWorkerTask<_WithMissingFonts<R>> {
+  _CooperativeTask(this._task, this._document) : _missingFonts = _MissingFonts(documentAddress: _document);
+  final BackgroundWorkerTask<R> _task;
+  final int? _document;
+  final _MissingFonts _missingFonts;
+
+  bool get _isDocumentIdle => !_PdfiumRenderTask._activePages.any((page) => _document == null || page.$1 == _document);
+
+  @override
+  bool get isCanceled => _isDocumentIdle && _task.isCanceled;
+
+  @override
+  bool get isReady => _isDocumentIdle && (_task.isCanceled || _task.isReady);
+
+  @override
+  bool run() => _missingFonts.run(_task.run);
+
+  @override
+  _WithMissingFonts<R> get result => _WithMissingFonts(_task.result, _missingFonts);
+
+  @override
+  void dispose() => _missingFonts.run(_task.dispose);
+}
+
+class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
+  _PdfiumRenderTask(this.params) : _missingFonts = _MissingFonts(documentAddress: params.document);
   final _PdfiumRenderParams params;
+  final _MissingFonts _missingFonts;
   static const _maxActiveBytes = 64 * 1024 * 1024;
   static const _maxActiveTasks = 4;
   static final _activePages = <(int, int)>{};
@@ -2288,6 +2807,8 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
   NativeCallable<Int Function(Pointer<pdfium_bindings.IFSDK_PAUSE>)>? _pauseCallback;
   var _admitted = false;
   var _renderStarted = false;
+  var _renderComplete = false;
+  var _convertedBytes = 0;
   var _result = 0;
 
   @override
@@ -2302,8 +2823,11 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
           (_activeBytes == 0 || _activeBytes + _bytes <= _maxActiveBytes));
 
   @override
-  bool run() {
+  bool run() => _missingFonts.run(_run);
+
+  bool _run() {
     if (isCanceled) return true;
+    if (_renderComplete) return _finishRendering();
     if (!_admitted) {
       _activePages.add(_pageKey);
       _activeBytes += _bytes;
@@ -2317,8 +2841,11 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
         params.width * 4,
       );
       if (_bitmap == nullptr) throw PdfException('FPDFBitmap_CreateEx(${params.width}, ${params.height}) failed.');
-      _page = pdfium.FPDF_LoadPage(pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document), params.pageNumber - 1);
+      _page = _loadPageForFontReport(pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document), params.pageNumber - 1);
       if (_page == nullptr) throw PdfException('FPDF_LoadPage(${params.pageNumber}) failed.');
+      if (isCanceled) return true;
+      final curve = params.curve;
+      if (curve != null) _applyToneCurve(curve);
       if (isCanceled) return true;
       pdfium.FPDFBitmap_FillRect(_bitmap, 0, 0, params.width, params.height, params.backgroundColor);
       _pause = calloc<pdfium_bindings.IFSDK_PAUSE>();
@@ -2338,6 +2865,9 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
     final int status;
     if (!_renderStarted) {
       _renderStarted = true;
+      final flags =
+          params.flags |
+          (params.annotationRenderingMode != PdfAnnotationRenderingMode.none ? pdfium_bindings.FPDF_ANNOT : 0);
       status = pdfium.FPDF_RenderPageBitmap_Start(
         _bitmap,
         _page,
@@ -2346,8 +2876,7 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
         params.fullWidth,
         params.fullHeight,
         params.rotation,
-        params.flags |
-            (params.annotationRenderingMode != PdfAnnotationRenderingMode.none ? pdfium_bindings.FPDF_ANNOT : 0),
+        flags,
         _pause,
       );
     } else {
@@ -2376,16 +2905,79 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<int> {
       );
     }
     if (isCanceled) return true;
+    _renderComplete = true;
+    return _finishRendering();
+  }
+
+  // Each render loads its own page handle and closes it without generating or saving content.
+  void _applyToneCurve(PdfDarkModeToneCurve curve) => using((arena) {
+    final rgba = arena<UnsignedInt>(4);
+    final objects = [
+      for (var i = 0, n = pdfium.FPDFPage_CountObjects(_page); i < n; i++) pdfium.FPDFPage_GetObject(_page, i),
+    ];
+    final visited = <int>{};
+    while (objects.isNotEmpty && !isCanceled) {
+      final object = objects.removeLast();
+      if (object == nullptr || !visited.add(object.address)) continue;
+      final type = pdfium.FPDFPageObj_GetType(object);
+      if (type == pdfium_bindings.FPDF_PAGEOBJ_FORM) {
+        for (var i = 0, n = pdfium.FPDFFormObj_CountObjects(object); i < n; i++) {
+          objects.add(pdfium.FPDFFormObj_GetObject(object, i));
+        }
+      } else if (type == pdfium_bindings.FPDF_PAGEOBJ_PATH || type == pdfium_bindings.FPDF_PAGEOBJ_TEXT) {
+        for (final stroke in [false, true]) {
+          final read = stroke ? pdfium.FPDFPageObj_GetStrokeColor : pdfium.FPDFPageObj_GetFillColor;
+          if (read(object, rgba, rgba + 1, rgba + 2, rgba + 3) == 0) continue;
+          final color = curve.transformRgb(rgba[0], rgba[1], rgba[2]);
+          final write = stroke ? pdfium.FPDFPageObj_SetStrokeColor : pdfium.FPDFPageObj_SetFillColor;
+          write(object, color >> 16, (color >> 8) & 255, color & 255, rgba[3]);
+        }
+      }
+    }
+  });
+
+  bool _finishRendering() {
+    if (isCanceled) return true;
+    if (params.premultipliedAlpha || params.invert) {
+      // Check cancellation in bounded chunks, and yield after a short time slice without scheduling every chunk.
+      const bytesPerChunk = 64 * 1024 * 4;
+      final pixels = _buffer;
+      final length = _bytes;
+      _slice
+        ..reset()
+        ..start();
+      do {
+        final end = min(_convertedBytes + bytesPerChunk, length);
+        for (var i = _convertedBytes; i < end; i += 4) {
+          if (params.invert) {
+            pixels[i] ^= 255;
+            pixels[i + 1] ^= 255;
+            pixels[i + 2] ^= 255;
+          }
+          if (!params.premultipliedAlpha) continue;
+          final alpha = pixels[i + 3];
+          pixels[i] = pixels[i] * alpha ~/ 255;
+          pixels[i + 1] = pixels[i + 1] * alpha ~/ 255;
+          pixels[i + 2] = pixels[i + 2] * alpha ~/ 255;
+        }
+        _convertedBytes = end;
+        if (isCanceled) return true;
+      } while (_convertedBytes < length && _slice.elapsedMicroseconds < 4000);
+      _slice.stop();
+      if (_convertedBytes < length) return false;
+    }
     _result = _buffer.address;
     _buffer = nullptr;
     return true;
   }
 
   @override
-  int get result => _result;
+  _WithMissingFonts<int> get result => _WithMissingFonts(_result, _missingFonts);
 
   @override
-  void dispose() {
+  void dispose() => _missingFonts.run(_dispose);
+
+  void _dispose() {
     if (_renderStarted) pdfium.FPDF_RenderPage_Close(_page);
     if (_page != nullptr) pdfium.FPDF_ClosePage(_page);
     if (_bitmap != nullptr) pdfium.FPDFBitmap_Destroy(_bitmap);

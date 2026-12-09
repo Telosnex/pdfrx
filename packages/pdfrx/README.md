@@ -67,7 +67,7 @@ Add this to your package's `pubspec.yaml` file and execute `flutter pub get`:
 
 ```yaml
 dependencies:
-  pdfrx: ^3.1.0
+  pdfrx: ^3.6.0
 ```
 
 **Note:** You only need to add `pdfrx` to your dependencies. The `pdfrx_engine` package is automatically included as a dependency of `pdfrx`.
@@ -153,6 +153,8 @@ See [pdfrx Documentation](https://github.com/espresso3389/pdfrx/blob/master/doc/
 
 [PdfPageView](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfPageView-class.html) is just another PDF widget that shows only one page. It accepts [PdfDocument](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfDocument-class.html) and page number to show a page within the document.
 
+The widget discards obsolete render results after a page, document, rotation, content, or size change. If rendering fails or returns no image, a later rebuild can retry at the same size. It does not repeatedly retry while idle, and it can retain the previous successful image while rendering a different size.
+
 [PdfDocumentViewBuilder](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfDocumentViewBuilder-class.html) is used to safely manage [PdfDocument](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfDocument-class.html) inside widget tree and it accepts [`builder`](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfDocumentViewBuilder/builder.html) parameter that creates child widgets.
 
 The following fragment is a typical use of these widgets:
@@ -200,6 +202,8 @@ PdfDocumentViewBuilder.asset(
 - [PdfPageView](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfPageView-class.html) - Single page display widget
 
 ### Low-Level PDF API (pdfrx_engine)
+
+For page tags, heading text, and content rectangles, see [Exploring tagged PDF structure](https://github.com/espresso3389/pdfrx/blob/master/doc/Tagged-PDF-Structure.md).
 
 For advanced use cases requiring direct PDF manipulation without Flutter widgets, see the [pdfrx_engine API reference](https://pub.dev/documentation/pdfrx_engine/latest/). This includes:
 

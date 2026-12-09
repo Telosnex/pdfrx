@@ -11,7 +11,7 @@ function client() {
     postMessage(message) { this.sent.push(message); }
     terminate() { this.terminated = true; }
   }
-  const context = vm.createContext({ Worker: FakeWorker, console, pdfiumWasmWorkerUrl: 'worker.js' });
+  const context = vm.createContext({ Worker: FakeWorker, console, setTimeout: () => 1, clearTimeout() {}, pdfiumWasmWorkerUrl: 'worker.js' });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../assets/pdfium_client.js'), 'utf8'), context);
   return { worker, api: context.PdfiumWasmCommunicator };
 }
@@ -32,8 +32,8 @@ test('stop rejects pending commands, terminates worker, and is idempotent', asyn
 test('worker crash rejects pending commands', async () => {
   const { worker, api } = client();
   const pending = api.sendCommand('loadText');
-  worker.onerror(new Error('boom'));
-  await assert.rejects(pending, /failed/);
+  worker.onerror({ message: 'boom' });
+  await assert.rejects(pending, /boom/);
   assert.equal(worker.terminated, true);
 });
 
