@@ -1,72 +1,67 @@
 {
   "_comment": "PDFium for every platform, from bblanchon/pdfium-binaries. Update with tool/update_pdfium.dart: see doc/updating-pdfium.md.",
-  "release": "chromium/8179",
-  "version": "160.0.8179.0",
+  "release": "chromium/8193",
+  "version": "160.0.8193.0",
   "archives": {
     "android-arm": {
-      "sha256": "e4270c933ba496681cde6274389b598d97383403acb75ec10fe8b8de1aa51007"
+      "sha256": "4212a157e52d0a436db4d70b6f67120a3f915013d73305bb50ee08032982b877"
     },
     "android-arm64": {
-      "sha256": "e74f8d3deb968dcf7e09a15152f19393df932ffc4e519149e61e8e0ee15c9753"
+      "sha256": "669a927863bb2b2d827ed928dee7badef7c3ee2d42693a3d6b19d7e170e78768"
     },
     "android-x64": {
-      "sha256": "fd7f3afdae094549e77b44a95e88ff00cb59e84ba5eb5fc79470ccf10c85ccf9"
+      "sha256": "a3e1089adbd6a2bf7ad2cd33335eb00699bd66ce39568515d1eba037b4c3cfcc"
     },
     "android-x86": {
-      "sha256": "f5d2f7d245f1eec6579df9b86f1d9b3836fe9fa74e39ec904b4aa1681b60cc91"
+      "sha256": "ea4c5da00a7ad8c09e4ace4950a3f0acddec1db9a2df2d4497ce67fe6670c7df"
     },
     "linux-arm": {
-      "sha256": "e60d2aecd9a3f389f497fd3474c6775e83d308ae79efeeafcb29a4c119dd9e0e"
+      "sha256": "61c9c6e2312b3e1e3913ee6159ab9b4023055c2687221913961cf6e0f728bd33"
     },
     "linux-arm64": {
-      "sha256": "18bb6d568257b28d14f6c3b8bfb48caf73d4615b319ca4d43b424c2a03431d9f"
+      "sha256": "b1277515589da87eff56325f56cbd2cf1c7e5a0cf9ab5ef82af46f3690d36792"
     },
     "linux-x64": {
-      "sha256": "b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b"
+      "sha256": "36c4e0662cd8189e43a67632dc39ed895ff80d68d51213058f17cc2d186845d3"
     },
     "linux-x86": {
-      "sha256": "e6a9851eb2f91b39b46bc2754902575fb43cdd39da70c1561b4a8ed5d98fe1eb"
+      "sha256": "db45e6a42e5377fb347a5f483297f89d84fee929bc23e6dd04d3bcf9bb1e7b5a"
     },
     "mac-arm64": {
-      "sha256": "44b7c6f55dd33454d0909728bd0adf6c86a8e141b36f07a6b6f50e228e1dfb46"
+      "sha256": "c300f2e27aa33b08d68ca0170491a0d99197eea932f63b817d57745d0ab22ca0"
     },
     "mac-x64": {
-      "sha256": "b29bbfe37efcad5b443fa3556c0485ec96fc1992d5b19d84df49d48fbed1d0d2"
+      "sha256": "01d8ffa1fb48a26ce0a397a10f2e2190be2dafeac66342521e57c9752a4e7cf0"
     },
     "win-arm64": {
-      "sha256": "9c659bf0cd9bdefcbf7ec0e4b1675c2961e0fdfd4ce097b411efd9742832fe06"
+      "sha256": "dc7a249524db527c22bf31158e9ff02374396ed2da6783d85dae7073e92d198e"
     },
     "win-x64": {
-      "sha256": "836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6"
+      "sha256": "7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f"
     },
     "win-x86": {
-      "sha256": "bffb1e3a9410dd4a718085d5353e4063b77ccb15f005129f3d0fdfeb1cb2e312"
+      "sha256": "deb766c842e6f58872434def3065b9bee5fabadc72e2778ae348153b2ebfdc98"
     },
     "ios-catalyst-arm64": {
-      "sha256": "d3e9005104654b14541e76e46cf4755e8a6f586675d3169920350540cfbaecc7"
+      "sha256": "800f78a84931d9977d01346d6d8f890152d8f3519b47f383599c76a554f9594c"
     },
     "ios-catalyst-x64": {
-      "sha256": "67d380f45d5ee8d765d391676597fb1ffac025c025963e53b7dac105610d5a19"
+      "sha256": "35b4b8152d39e7cc4b223ee1488d1c888dd1591dd719e02cd4f9edd963d893cd"
     },
     "ios-device-arm64": {
-      "sha256": "eb1687fd3398dd1632682915c41c1d0783dfc1d2ac513da63493c2e0d046402e"
+      "sha256": "463c9e5bde4d57c5cb350633cc09e47f97ecdda7d426069cfa4c3e46359f91d8"
     },
     "ios-simulator-arm64": {
-      "sha256": "e2fe1160057ea1cf3af75562babdd270f67e5e2bc68e5fbe5edc1f8fbc3b2473"
+      "sha256": "1ca4caef1d2d62df5f3743085745bee3bb4101d9643a14291755737e184f6d7e"
     },
     "ios-simulator-x64": {
-      "sha256": "4af23ca931ef1b742ca43b4aafb6a809d3b9aebf3304c54a5ef8215c5d4bbfb7"
+      "sha256": "062eb04888a76f8d53b241a4b2c04e6a99f8e639e2d4d9236700912852af3c00"
     },
     "wasm": {
-      "sha256": "35a5ff5d72e874813b50febbd23f0697cf277b55aa7624a0410d88313b2a8dee"
+      "sha256": "52c8ff3dcc065439e3eb39244f25cec554768a4537a882adc42381c23475ade5"
     }
   },
   "wasm": {
-    "sha256": "851d808b1520a3fca980fa3c19754f8efc1e9df903a1c4c529fd41e63a7450e8"
-  },
-  "xcframework": {
-    "release": "chromium/8179",
-    "url": "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8179/PDFium-chromium-8179-20261124-165322.xcframework.zip",
-    "sha256": "414d344bafbafa25893019f518fba69e5b507b201759d1bf511c70babd2b5d5c"
+    "sha256": "1bf2f58f73f8e721ff038b866d334c6b9d0ad7c1d1f3ffc5879b3776294461ee"
   }
 }
