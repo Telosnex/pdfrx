@@ -7,6 +7,7 @@ import 'pdf_document.dart';
 import 'pdf_document_event.dart';
 import 'pdf_image.dart';
 import 'pdf_link.dart';
+import 'pdf_page_image_object.dart';
 import 'pdf_page_proxies.dart';
 import 'pdf_page_status_change.dart';
 import 'pdf_text.dart';
@@ -47,10 +48,13 @@ abstract class PdfPage {
   /// - If [x], [y] are not specified, (0,0) is used.
   /// - If [width], [height] are not specified, [fullWidth], [fullHeight] are used.
   /// - If [fullWidth], [fullHeight] are not specified, [PdfPage.width] and [PdfPage.height] are used (it means rendered at 72-dpi).
-  /// [backgroundColor] is `AARRGGBB` integer color notation used to fill the background of the page. If no color is specified, 0xffffffff (white) is used.
+  /// - [backgroundColor] sets the page backdrop as an `AARRGGBB` integer. The default is white for normal rendering,
+  ///   the curve's paper color for PDFium dark mode, and black for full-page inversion (including CoreGraphics dark mode).
   /// - [annotationRenderingMode] controls to render annotations or not. The default is [PdfAnnotationRenderingMode.annotationAndForms].
   /// - [flags] is used to specify additional rendering flags. The default is [PdfPageRenderFlags.none].
   /// - [cancellationToken] can be used to cancel the rendering process. It must be created by [createCancellationToken].
+  ///   On Web, cancellation skips queued rendering and stops waiting for page data. An already running synchronous
+  ///   PDFium render cannot be interrupted; its late result is discarded.
   /// - [priority] controls scheduling on backends that support it. When omitted, rendering is high priority, or low
   ///   priority inside `Pdfrx.runAsBackgroundWork`. It does not change image quality.
   ///
@@ -114,6 +118,39 @@ abstract class PdfPage {
   ///
   /// If the page is not loaded yet (progressive loading case only), this function returns an empty list.
   Future<List<PdfLink>> loadLinks({bool compact = false, bool enableAutoLinkDetection = true});
+
+  /// Load the image objects placed on the page.
+  ///
+  /// Only the bounds and pixel size of each image are loaded; call [PdfPageImageObject.loadImage] to decode the
+  /// pixels of the images you need. Images inside form XObjects are included, with their bounds mapped to page
+  /// coordinates.
+  ///
+  /// If the page is not loaded yet (progressive loading case only) or the document is disposed, this function
+  /// returns an empty list.
+  Future<List<PdfPageImageObject>> loadImages();
+}
+
+/// Optional backend capability for text extraction that can be cancelled before it starts.
+///
+/// Use [PdfPageBaseExtensions.loadTextCancellable] rather than calling this directly; it falls back
+/// to [PdfPage.loadText] on backends without this capability. Proxy pages forward it to their base page.
+abstract interface class PdfPageCancelableTextSource {
+  /// Loads the same raw text as [PdfPage.loadText], or null if [cancellationToken] is canceled
+  /// before the extraction starts.
+  ///
+  /// [cancellationToken] must be created by [PdfPage.createCancellationToken] on this page.
+  /// Extraction that has already started is not interrupted.
+  Future<PdfPageRawText?> loadTextWithCancellation(PdfPageRenderCancellationToken cancellationToken);
+}
+
+/// Optional backend capability for formatted text without retained character geometry.
+///
+/// Implementations must return exactly the [PdfPageBaseExtensions.loadStructuredText]
+/// full text, including the same normalization, whitespace and reading order.
+/// They may still need temporary geometry during extraction and formatting.
+abstract interface class PdfPageSearchTextSource {
+  /// Loads formatted text, or null when the page is unavailable.
+  Future<String?> loadSearchTextUncached();
 }
 
 /// Caches [loadLinksUncached] in a bounded cache shared by a document's pages.
@@ -260,6 +297,33 @@ class _PageLinkKey {
 
 /// Extension methods for [PdfPage].
 extension PdfPageBaseExtensions on PdfPage {
+  /// Loads the same raw text as [PdfPage.loadText], or null if [token] is canceled.
+  ///
+  /// Backends that support it skip extraction that has not started yet; extraction that is already
+  /// running cannot be interrupted. Other backends load the text and return null if [token] was
+  /// canceled meanwhile. [token] must be created by [PdfPage.createCancellationToken] on this page.
+  Future<PdfPageRawText?> loadTextCancellable(PdfPageRenderCancellationToken token) async {
+    if (token.isCanceled) return null;
+    if (this case final PdfPageCancelableTextSource source) {
+      return source.loadTextWithCancellation(token);
+    }
+    final result = await loadText();
+    return token.isCanceled ? null : result;
+  }
+
+  /// Loads the same text as [loadStructuredText], without returning geometry.
+  ///
+  /// Native PDFium formats on its worker and transfers only a string. Backends
+  /// without [PdfPageSearchTextSource] use the normal structured-text path.
+  /// This method does not cache; use `PdfPageSearchTextCache` for repeated scans.
+  /// An unloaded page returns null unless [ensureLoaded] is true.
+  Future<String?> loadSearchText({bool ensureLoaded = false}) async {
+    final page = ensureLoaded && !isLoaded ? await this.ensureLoaded() : this;
+    if (!page.isLoaded) return null;
+    if (page case PdfPageSearchTextSource source) return source.loadSearchTextUncached();
+    return (await page.loadStructuredText()).fullText;
+  }
+
   /// Load structured text with character bounding boxes.
   ///
   /// The function internally does test flow analysis (reading order) and line segmentation to detect
@@ -472,6 +536,13 @@ abstract class PdfPageRenderFlags {
 
   /// `FPDF_RENDER_NO_SMOOTHPATH` flag.
   static const noSmoothPath = 0x4000;
+
+  /// Map text and path lightness with the current curve on native and Web PDFium, preserving raster images.
+  /// On CoreGraphics this flag has the same effect as [invertColors]: the entire page is inverted, including images.
+  static const darkMode = 0x10000;
+
+  /// Invert all RGB channels, including raster images. Takes precedence over [darkMode].
+  static const invertColors = 0x20000;
 
   /// Output image is in premultiplied alpha format.
   static const premultipliedAlpha = 0x80000000;

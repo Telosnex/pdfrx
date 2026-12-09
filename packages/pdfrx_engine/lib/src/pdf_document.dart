@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'pdf_document_event.dart';
+import 'pdf_exception.dart';
 import 'pdf_font_resolver.dart';
 import 'pdf_outline_node.dart';
 import 'pdf_page.dart';
@@ -86,10 +87,14 @@ abstract class PdfDocument {
   /// are loaded progressively when [PdfDocument.loadPagesProgressively] is called explicitly.
   ///
   /// [sourceName] must be some ID, e.g., file name or URL, to identify the source of the PDF. If [sourceName] is not
-  /// unique for each source, the viewer may not work correctly.
+  /// unique for each source, the viewer may not work correctly. When omitted, a SHA-256 digest of [data] identifies
+  /// the source. Supply a stable name when available to avoid hashing large inputs.
   ///
   /// Web only: [allowDataOwnershipTransfer] is used to determine if the data buffer can be transferred to
-  /// the worker thread.
+  /// the worker thread. If true, a complete backing buffer may be detached and must no longer be used by the caller,
+  /// including through other views of the same buffer, even if opening fails. Subviews are copied to an exact-size
+  /// buffer so bytes outside the view remain usable. If false, the caller's buffer remains usable.
+  /// Web uploads the source once and reuses it across password attempts.
   ///
   /// On native PDFium platforms, [maxSizeToCacheOnMemory] is the maximum PDF size to load directly into native
   /// memory. Larger documents use on-demand reads. The default is 1MB. Other backends ignore this option.
@@ -194,6 +199,12 @@ abstract class PdfDocument {
   /// [preferRangeAccess] to prefer range access to download the PDF. The default is false.
   /// On Web, range access requires a CORS-enabled server that supports range requests.
   /// It is not supported if pdfrx is running without libpdfrx (**typically on Dart only**).
+  /// Outside Web, enable `Pdfrx.pinHttpRangeRepresentation` to pin range reads with `If-Match` to the strong `ETag` of the first response,
+  /// so cached blocks always come from one version of the file. A `412` or a changed ETag fails the
+  /// read and makes the next open revalidate the cache. A server that sends no ETag, only
+  /// `Last-Modified`, or a weak ETag cannot be pinned: the whole file is downloaded before the
+  /// document opens (a file of at most one block is fetched once), and with `Cache-Control: no-store`
+  /// the whole PDF is kept in memory while the document is open. See `Pdfrx.pinHttpRangeRepresentation`.
   ///
   /// [headers] is used to specify additional HTTP headers especially for authentication/authorization.
   ///
@@ -202,7 +213,8 @@ abstract class PdfDocument {
   /// [timeout] limits each complete HTTP request, including the response body (non-Web platforms only).
   /// It also limits waiting for headers or the next body chunk. When omitted, the idle limit is five seconds
   /// and the total limit is five minutes. Expiration aborts the request; partially downloaded blocks are not cached.
-  /// Increase this value for slow connections or large full downloads from servers without range support.
+  /// Increase this value for slow connections or large full downloads from servers without range support
+  /// or, with pinning enabled, without a strong `ETag`.
   static Future<PdfDocument> openUri(
     Uri uri, {
     PdfPasswordProvider? passwordProvider,
@@ -283,6 +295,8 @@ abstract class PdfDocument {
   /// Save the PDF document.
   ///
   /// This function internally calls [assemble] before encoding the PDF.
+  /// The native PDFium backend throws [PdfException] if saving fails, rather
+  /// than returning an empty or partially encoded PDF as a successful result.
   Future<Uint8List> encodePdf({bool incremental = false, bool removeSecurity = false});
 
   /// Execute native document task with the native document handle.

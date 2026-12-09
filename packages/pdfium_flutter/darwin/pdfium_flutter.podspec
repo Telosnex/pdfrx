@@ -1,8 +1,8 @@
 # PDFium.xcframework, built by packages/pdfium_flutter/tool/build_xcframework.sh.
 # Keep in step with packages/pdfium_dart/pdfium.json and Package.swift
 # (packages/pdfium_dart/test/pdfium_pins_test.dart checks).
-PDFIUM_URL = "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8179/PDFium-chromium-8179-20261124-165322.xcframework.zip"
-PDFIUM_HASH = "414d344bafbafa25893019f518fba69e5b507b201759d1bf511c70babd2b5d5c"
+PDFIUM_URL = "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8193/PDFium-chromium-8193-20261209-025824.xcframework.zip"
+PDFIUM_HASH = "5cc988c08d8ad4ab67b2d813c9dea2c45f7f4e40a02d24c37efc1f12424ca938"
 
 require 'yaml'
 

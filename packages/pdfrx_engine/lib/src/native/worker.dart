@@ -9,46 +9,11 @@ import 'package:synchronized/extension.dart';
 import 'package:synchronized/synchronized.dart';
 
 import '../pdfrx.dart';
+import '../pdfrx_cooperative_task.dart';
+
+export '../pdfrx_cooperative_task.dart' show BackgroundWorkerPriority, BackgroundWorkerTask;
 
 typedef PdfrxComputeCallback<M, R> = FutureOr<R> Function(M message);
-
-/// A synchronous native task that yields between units of work.
-///
-/// Instances are created and retained on the worker isolate. Native calls belong in [run] and [dispose], which run
-/// under the process gate. Readiness must depend only on resources released by another queued task.
-abstract class BackgroundWorkerTask<R> {
-  /// Whether this task can acquire its resources or resume its existing work.
-  bool get isReady => true;
-
-  /// Canceled tasks are drained first so their resources can be released promptly.
-  bool get isCanceled => false;
-
-  /// Runs one synchronous step; returns true when [result] is available.
-  bool run();
-
-  /// The completed result, which must be sendable between isolates.
-  R get result;
-
-  /// Releases task-owned native resources after completion or failure.
-  void dispose();
-}
-
-/// Scheduling priority of a [BackgroundWorker.compute] call.
-///
-/// All PDFium work in the process funnels through a single worker isolate, so a long run of background work
-/// (text extraction, outline parsing, document loading, ...) can delay latency-sensitive work such as rendering the
-/// pages currently on screen. The worker keeps one queue per priority and always picks the pending item of the highest
-/// priority; items of the same priority run in FIFO order.
-enum BackgroundWorkerPriority {
-  /// Latency-sensitive work (page rendering, on-demand measurement of visible pages).
-  high,
-
-  /// Everything else. This is the default outside [Pdfrx.runAsBackgroundWork].
-  normal,
-
-  /// Background work that should wait for everything else; the default inside [Pdfrx.runAsBackgroundWork].
-  low,
-}
 
 /// Background worker based on Dart [Isolate].
 class BackgroundWorker {
@@ -356,13 +321,24 @@ class _WorkerSuspension {
 /// task holding those resources can finish; canceled tasks are drained before other work.
 class _WorkerScheduler {
   final _queues = [for (final _ in BackgroundWorkerPriority.values) Queue<_ComputeParams>()];
+  final _cancellationCandidates = [for (final _ in BackgroundWorkerPriority.values) Queue<_ComputeParams>()];
   var _drainScheduled = false;
 
   bool get isEmpty => _queues.every((queue) => queue.isEmpty);
 
   void enqueue(_ComputeParams params) {
-    _queues[params.priority.index].add(params);
+    _add(params);
     _scheduleDrain();
+  }
+
+  void _add(_ComputeParams params) {
+    _queues[params.priority.index].addLast(params);
+    if (params is _TaskExecuteParams) _cancellationCandidates[params.priority.index].add(params);
+  }
+
+  void _remove(_ComputeParams params) {
+    _queues[params.priority.index].remove(params);
+    if (params is _TaskExecuteParams) _cancellationCandidates[params.priority.index].remove(params);
   }
 
   /// Runs every queued item now, in priority order, without yielding to the event loop.
@@ -397,21 +373,35 @@ class _WorkerScheduler {
 
   void _executeNext() {
     final params = _next();
-    if (!params.execute()) _queues[params.priority.index].addLast(params);
+    if (!params.execute()) _add(params);
   }
 
   _ComputeParams _next() {
-    for (final canceledOnly in [true, false]) {
-      for (final queue in _queues) {
-        for (final item in queue) {
-          if (canceledOnly ? item.isCanceled : item.isReady) {
-            queue.remove(item);
-            return item;
-          }
+    // Ordinary callbacks cannot be canceled. Poll only cooperative tasks, in
+    // their current priority/FIFO order, rather than scan every queued callback.
+    for (final candidates in _cancellationCandidates) {
+      for (final item in candidates) {
+        if (item.isCanceled) {
+          _remove(item);
+          return item;
         }
       }
     }
-    throw StateError('Cooperative worker tasks are waiting without a runnable resource owner.');
+    for (final queue in _queues) {
+      for (final item in queue) {
+        if (item.isReady) {
+          _remove(item);
+          return item;
+        }
+      }
+    }
+    // Only cooperative tasks can be blocked. Fail one through its usual cleanup
+    // path, then recheck readiness in case disposal released a resource.
+    final blocked = _queues.firstWhere((queue) => queue.isNotEmpty).first as _TaskExecuteParams;
+    _remove(blocked);
+    blocked._schedulingError = StateError('Cooperative worker tasks are waiting without a runnable resource owner.');
+    blocked._schedulingStack = StackTrace.current;
+    return blocked;
   }
 }
 

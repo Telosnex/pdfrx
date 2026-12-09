@@ -64,7 +64,7 @@ You should call [pdfrxInitialize()](https://pub.dev/documentation/pdfrx_engine/l
 
 ### Rendering priority
 
-Pass `priority: PdfPageRenderPriority.low` to [PdfPage.render](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfPage/render.html) for speculative renders such as thumbnails. Native PDFium supports `high`, `normal`, and `low` scheduling priorities; this does not change image quality. Without a priority, rendering uses high priority normally and low priority inside [Pdfrx.runAsBackgroundWork](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/Pdfrx/runAsBackgroundWork.html). An explicit priority overrides that scope. Web and CoreGraphics accept the hint without changing scheduling.
+Pass `priority: PdfPageRenderPriority.low` to [PdfPage.render](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfPage/render.html) for speculative renders such as thumbnails. Native PDFium and Web use `high`, `normal`, and `low` to schedule render work. Without a priority, rendering uses high priority normally and low priority inside [Pdfrx.runAsBackgroundWork](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/Pdfrx/runAsBackgroundWork.html). An explicit priority overrides that scope. CoreGraphics ignores the scheduling hint.
 
 Custom classes that extend or implement [PdfPage](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfPage-class.html) take `PdfPageRenderPriority? priority` in their `render` named parameters; wrappers should pass `priority: priority` to the underlying page.
 
@@ -104,6 +104,39 @@ void main() async {
 }
 ```
 
+### Saving large documents to an asynchronous destination
+
+Use [saveTo](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfDocumentSaving/saveTo.html) when the destination can accept chunks. Native PDFium encodes into a private temporary file, then delivers its contents one chunk at a time. Allow temporary disk space for the entire encoded PDF. Each callback receives an owned Dart buffer of at most 64 KiB, so it can safely pass the buffer to asynchronous file, network, or platform APIs. Return the exact number of accepted bytes; an incomplete write or a thrown error fails the save.
+
+```dart
+final stagingDirectory = await Directory('output').createTemp('.pdf-save-');
+final staging = File('${stagingDirectory.path}/document.pdf');
+try {
+  final file = await staging.open(mode: FileMode.write);
+  try {
+    await document.saveTo((chunk, position) async {
+      await file.writeFrom(chunk);
+      return chunk.length;
+    });
+    await file.flush();
+  } finally {
+    await file.close();
+  }
+  // Publish only after encoding, writes, flush, and close all succeeded.
+  await staging.rename('output/document.pdf');
+} finally {
+  await stagingDirectory.delete(recursive: true);
+}
+```
+
+The destination directory must already exist. Keep the staging file on the destination filesystem and never overwrite a file that is still serving as an open document's input. The caller owns the destination and its publication policy: on failure it may contain a partial PDF, so a socket or external provider also needs an explicit abort/commit strategy. `saveTo` does not close the destination for you.
+
+Pass a [PdfDocumentSaveCancellationToken](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfDocumentSaveCancellationToken-class.html) and call `cancel()` to stop between writes. An in-progress write is awaited before cleanup; a callback that never completes cannot be interrupted by the token. Once the first callback runs, the native worker is available for rendering and the source document can be disposed. The temporary file is removed after delivery, including on failure or cancellation.
+
+The `incremental` and `removeSecurity` flags match [encodePdf](https://pub.dev/documentation/pdfrx_engine/latest/pdfrx_engine/PdfDocument/encodePdf.html). The bytes API is unchanged. Check `document.supportsStreamingSave` when bounded output memory is required: Web and custom backends without the optional streaming capability fall back to `encodePdf` and retain the full output before delivering chunks. The 64 KiB bound describes buffers owned by the streaming delivery path, not PDFium's input/parser memory, buffers retained by a destination, or total process RSS.
+
+For a reproducible comparison, run `dart run tool/pdf_save_benchmark.dart generate input.pdf 64` to create a deterministic 64-page image fixture, then run the tool with `bytes input.pdf output.pdf` and `sink input.pdf output.pdf` in separate processes. It reports encoding-plus-writing time, peak process RSS, output size, and callback sizes, and verifies the page count by reopening the output. Use identical input files and alternate modes; JIT/compiler memory and filesystem caching can affect the result. AOT-compiled runs isolate the product path more closely. When using `dart compile exe`, set `PDFIUM_PATH` to the same PDFium library used by the build hook; use `dart run` to test `--process-gate` with its native asset installed.
+
 ### Image-to-PDF Conversion Example
 
 The following example shows how to convert JPEG images to PDF:
@@ -139,6 +172,7 @@ For more complex examples including selective page combining with range specific
 For detailed guides and tutorials, see the [documentation](https://github.com/espresso3389/pdfrx/tree/master/doc):
 
 - [PDF Page Manipulation](https://github.com/espresso3389/pdfrx/blob/master/doc/PDF-Page-Manipulation.md) - Re-arrange, combine, and extract PDF pages
+- [Extracting Embedded Images](https://github.com/espresso3389/pdfrx/blob/master/doc/Extracting-Embedded-Images.md) - Export embedded images
 - [Importing Images to PDF](https://github.com/espresso3389/pdfrx/blob/master/doc/Importing-Images-to-PDF.md) - Convert images to PDF and insert images into PDFs
 
 ## Loading and Performance Guides

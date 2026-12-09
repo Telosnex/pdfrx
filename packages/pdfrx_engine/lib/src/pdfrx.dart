@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
+import 'pdf_disk_cache_policy.dart';
+
 /// Emits a [Pdfrx.debugLazyLoading] trace line.
 ///
 /// Callers are expected to check the flag themselves so that building the
@@ -55,6 +57,24 @@ class Pdfrx {
   /// It is not supported on Flutter Web.
   static http.Client Function()? createHttpClient;
 
+  /// Maximum contiguous demanded blocks combined into one native HTTP request.
+  ///
+  /// Values from 1 through 4 are supported. Requests are also capped at 4 MiB,
+  /// except when one configured block is larger. Use 1 for low-latency endpoints
+  /// where coalescing does not help. Single-flight and one-request concurrency
+  /// remain enabled. Captured when a document opens; ignored on Web.
+  static int maxHttpRangeBlocks = 4;
+
+  /// Whether HTTP range reads are pinned to one representation of the file by its strong `ETag`.
+  ///
+  /// When true, later ranges are sent with `If-Match`, so a file replaced on the server is never
+  /// mixed with cached blocks of the old one. A server that sends no ETag or only a weak one cannot
+  /// be pinned, so the whole file is downloaded instead (see `PdfDocument.openUri`).
+  /// The default is false to preserve unconditional range requests, for example to servers whose strong
+  /// ETags differ between load-balanced nodes, accepting that a file replaced while it is read may
+  /// be assembled from both versions. Captured when a document opens; ignored on Web.
+  static bool pinHttpRangeRepresentation = false;
+
   /// To override the default pdfium WASM modules directory URL. It must be terminated by '/'.
   static String? pdfiumWasmModulesUrl;
 
@@ -93,13 +113,20 @@ class Pdfrx {
   /// directory on your own file system.
   static String? cacheDirectoryPath;
 
+  /// Retention limits for the native HTTP disk cache, applied on open and close.
+  ///
+  /// Active working files are excluded. This policy only manages the package's
+  /// versioned HTTP cache; legacy caches and caller-owned files are untouched.
+  /// Configure this before opening documents. Not supported on Web/CoreGraphics.
+  static PdfDiskCachePolicy diskCachePolicy = const PdfDiskCachePolicy();
+
   static Map<String, int>? pdfiumNativeBindings;
 
   /// Runs [action] with the PDFium work it starts scheduled as background work.
   ///
   /// The native PDFium backend runs PDFium calls on one worker. Operations started inside [action] use lower
-  /// priority unless they specify one explicitly; this includes page renders with no explicit priority. Other
-  /// backends run [action] unchanged.
+  /// priority unless they specify one explicitly; this includes page renders with no explicit priority. The Web
+  /// backend also applies this priority to page renders. Other backends run [action] unchanged.
   ///
   /// Native page renders yield cooperatively at PDFium pause points, but individual native calls and final form
   /// drawing may not be interruptible. Background work can wait indefinitely while higher-priority work keeps

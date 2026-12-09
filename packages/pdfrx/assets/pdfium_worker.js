@@ -651,26 +651,33 @@ const emEnv = {
     console.error(StringUtils.utf8BytesToString(new Uint8Array(Pdfium.memory.buffer, str)));
   },
   emscripten_resize_heap: function (requestedSizeInBytes) {
-    const maxHeapSizeInBytes = 2 * 1024 * 1024 * 1024; // 2GB
-    if (requestedSizeInBytes > maxHeapSizeInBytes) {
+    requestedSizeInBytes >>>= 0; // size_t arrives as a signed i32
+    const pageSize = 65536;
+    const maxPageCount = 32768; // 2 GiB, the maximum declared by pdfium.wasm
+    if (requestedSizeInBytes > maxPageCount * pageSize) {
       console.error(
-        `emscripten_resize_heap: Cannot enlarge memory, asked for ${requestedPageCount} bytes but limit is ${maxHeapSizeInBytes}`
+        `emscripten_resize_heap: Cannot enlarge memory, asked for ${requestedSizeInBytes} bytes but limit is ${maxPageCount * pageSize}`
       );
       return false;
     }
 
-    const pageSize = 65536;
-    const oldPageCount = ((Pdfium.memory.buffer.byteLength + pageSize - 1) / pageSize) | 0;
-    const requestedPageCount = ((requestedSizeInBytes + pageSize - 1) / pageSize) | 0;
-    const newPageCount = Math.max(oldPageCount * 1.5, requestedPageCount) | 0;
-    try {
-      Pdfium.memory.grow(newPageCount - oldPageCount);
-      console.log(`emscripten_resize_heap: ${oldPageCount} => ${newPageCount}`);
-      return true;
-    } catch (e) {
-      console.error(`emscripten_resize_heap: Failed to resize heap: ${_error(e)}`);
-      return false;
+    const oldPageCount = Pdfium.memory.buffer.byteLength / pageSize;
+    const requestedPageCount = Math.ceil(requestedSizeInBytes / pageSize);
+    // Grow by 1.5x, capped at the maximum: an uncapped step throws once the heap passes 2/3 of it.
+    // If the larger step cannot be reserved, fall back to exactly the requested size.
+    const steppedPageCount = Math.min(Math.max(Math.floor(oldPageCount * 1.5), requestedPageCount), maxPageCount);
+    let error;
+    for (const newPageCount of new Set([steppedPageCount, requestedPageCount])) {
+      try {
+        Pdfium.memory.grow(newPageCount - oldPageCount);
+        console.log(`emscripten_resize_heap: ${oldPageCount} => ${newPageCount}`);
+        return true;
+      } catch (e) {
+        error = e;
+      }
     }
+    console.error(`emscripten_resize_heap: Failed to resize heap: ${_error(error)}`);
+    return false;
   },
   exit: function (status) {
     _notImplemented('exit');
@@ -827,6 +834,104 @@ async function loadDocumentFromUrl(params) {
 
 const PDF_RANGE_DOWNLOAD_BLOCK_SIZE = 64 * 1024;
 
+class PdfSparseRangeIndex {
+  constructor() { this.root = null; this.seed = 0x9e3779b9; }
+  get length() { return this._size(this.root); }
+  _size(node) { return node?.size ?? 0; }
+  _update(node) {
+    node.size = 1 + this._size(node.left) + this._size(node.right);
+    return node;
+  }
+  _split(node, offset) {
+    if (!node) return [null, null];
+    if (node.value.offset < offset) {
+      const [left, right] = this._split(node.right, offset);
+      node.right = left;
+      return [this._update(node), right];
+    }
+    const [left, right] = this._split(node.left, offset);
+    node.left = right;
+    return [left, this._update(node)];
+  }
+  _merge(left, right) {
+    if (!left || !right) return left ?? right;
+    if (left.priority < right.priority) {
+      left.right = this._merge(left.right, right);
+      return this._update(left);
+    }
+    right.left = this._merge(left, right.left);
+    return this._update(right);
+  }
+  _last(node) {
+    while (node?.right) node = node.right;
+    return node;
+  }
+  add(offset, end) {
+    this.lookup = null;
+    let [left, right] = this._split(this.root, offset);
+    const previous = this._last(left);
+    if (previous && previous.value.end >= offset) {
+      offset = previous.value.offset;
+      end = Math.max(end, previous.value.end);
+      [left] = this._split(left, offset);
+    }
+    const [overlapping, remainder] = this._split(right, end + 1);
+    if (overlapping) end = Math.max(end, this._last(overlapping).value.end);
+    this.seed ^= this.seed << 13;
+    this.seed ^= this.seed >>> 17;
+    this.seed ^= this.seed << 5;
+    const node = { value: { offset, end }, priority: this.seed >>> 0, size: 1, left: null, right: null };
+    this.root = this._merge(this._merge(left, node), remainder);
+  }
+  floorIndex(offset) {
+    let node = this.root, before = 0, result = -1;
+    while (node) {
+      if (node.value.offset <= offset) {
+        result = before + this._size(node.left);
+        before = result + 1;
+        node = node.right;
+      } else node = node.left;
+    }
+    return result;
+  }
+  find(offset) {
+    const cached = this.lookup;
+    if (cached && offset >= cached.range.offset && offset < cached.until) return cached.range;
+    let node = this.root, range, until = Infinity;
+    while (node) {
+      if (node.value.offset <= offset) {
+        range = node.value;
+        node = node.right;
+      } else {
+        until = node.value.offset;
+        node = node.left;
+      }
+    }
+    this.lookup = range ? { range, until } : null;
+    return range;
+  }
+  at(index) {
+    let node = this.root;
+    while (node && index >= 0) {
+      const left = this._size(node.left);
+      if (index === left) return node.value;
+      if (index < left) node = node.left;
+      else { index -= left + 1; node = node.right; }
+    }
+    return undefined;
+  }
+  *[Symbol.iterator]() {
+    const stack = [];
+    let node = this.root;
+    while (node || stack.length) {
+      while (node) { stack.push(node); node = node.left; }
+      node = stack.pop();
+      yield node.value;
+      node = node.right;
+    }
+  }
+}
+
 class PdfRangeCache {
   /**
    * @param {string} url
@@ -840,14 +945,59 @@ class PdfRangeCache {
     this.withCredentials = withCredentials;
     this.progressCallbackId = progressCallbackId;
     this.fileSize = 0;
-    /** @type {ByteRange[]} */
-    this.ranges = [];
-    /** @type {{offset: number, data: Uint8Array}[]} */
+    /** @type {PdfSparseRangeIndex} */
+    this.ranges = new PdfSparseRangeIndex();
+    /**
+     * Nonoverlapping payloads sorted by offset.
+     * @type {{offset: number, data: Uint8Array}[]}
+     */
     this.chunks = [];
     /** @type {ArrayBuffer|null} */
     this.fullData = null;
     this.bytesCached = 0;
+    // Count owned backing buffers separately from the logical range coverage.
+    this.payloadBytes = 0;
+    /** @type {Set<ArrayBuffer>} */
+    this.payloadBuffers = new Set();
+    this.hasCompleteResponse = false;
+    /** @type {Set<{offset: number, end: number, promise: Promise<boolean>}>} */
+    this.pendingDownloads = new Set();
     this.nextUnhintedBlockOffset = 0;
+    this.abortController = new AbortController();
+  }
+
+  throwIfCancelled() {
+    if (this.abortController.signal.aborted) throw new Error('PDF range loading was cancelled');
+  }
+
+  cancel() {
+    this.abortController.abort();
+  }
+
+  dispose() {
+    this.cancel();
+    this.chunks = [];
+    this.ranges = new PdfSparseRangeIndex();
+    this.fullData = null;
+    this.bytesCached = 0;
+    this.payloadBytes = 0;
+    this.payloadBuffers.clear();
+    this.pendingDownloads.clear();
+    this.progressCallbackId = undefined;
+  }
+
+  // Settle locally even when a custom fetch implementation ignores AbortSignal.
+  _wait(promise) {
+    const signal = this.abortController.signal;
+    return new Promise((resolve, reject) => {
+      const cancelled = () => reject(new Error('PDF range loading was cancelled'));
+      if (signal.aborted) cancelled();
+      else signal.addEventListener('abort', cancelled, { once: true });
+      Promise.resolve(promise).then(
+        (value) => { signal.removeEventListener('abort', cancelled); resolve(value); },
+        (error) => { signal.removeEventListener('abort', cancelled); reject(error); },
+      );
+    });
   }
 
   /**
@@ -875,14 +1025,20 @@ class PdfRangeCache {
   }
 
   async ensureFileSize() {
-    if (this.fileSize > 0) return this.fileSize;
-    const response = await fetch(this.url, {
+    this.throwIfCancelled();
+    if (this.hasCompleteResponse || this.fileSize > 0) return this.fileSize;
+    const response = await this._wait(fetch(this.url, {
+      signal: this.abortController.signal,
       method: 'HEAD',
       headers: this.headers,
       mode: 'cors',
       credentials: this.fetchCredentials,
       redirect: 'follow',
-    });
+    }));
+    this.throwIfCancelled();
+    // A concurrent body may have established the size while HEAD was pending.
+    // In particular, a complete response is authoritative even after handoff.
+    if (this.hasCompleteResponse || this.fileSize > 0) return this.fileSize;
     if (!response.ok) {
       throw new Error(`Failed to get PDF file size: ${response.status} ${response.statusText}`);
     }
@@ -901,12 +1057,26 @@ class PdfRangeCache {
    */
   isDataAvailable(offset, size) {
     if (size <= 0) return true;
-    const end = offset + size;
-    for (const range of this.ranges) {
-      if (offset >= range.offset && end <= range.end) return true;
-      if (range.offset > offset) return false;
+    const range = this.ranges.find(offset);
+    return range !== undefined && offset + size <= range.end;
+  }
+
+  /**
+   * Find the last entry starting at or before offset in a sorted range index.
+   * @param {{offset: number}[]} ranges
+   * @param {number} offset
+   * @returns {number} -1 if offset precedes the first entry.
+   */
+  _findRangeIndex(ranges, offset) {
+    if (ranges instanceof PdfSparseRangeIndex) return ranges.floorIndex(offset);
+    let low = 0;
+    let high = ranges.length;
+    while (low < high) {
+      const middle = low + ((high - low) >>> 1);
+      if (ranges[middle].offset <= offset) low = middle + 1;
+      else high = middle;
     }
-    return false;
+    return low - 1;
   }
 
   /**
@@ -921,7 +1091,8 @@ class PdfRangeCache {
     /** @type {ByteRange[]} */
     const missing = [];
 
-    for (const range of this.ranges) {
+    for (let i = Math.max(0, this._findRangeIndex(this.ranges, offset)); i < this.ranges.length; i++) {
+      const range = this.ranges.at(i);
       if (range.end <= position) continue;
       if (range.offset >= end) break;
       if (position < range.offset) {
@@ -942,6 +1113,7 @@ class PdfRangeCache {
    */
   async nextUnhintedBlock() {
     await this.ensureFileSize();
+    this.throwIfCancelled();
 
     const tailOffset = Math.floor((this.fileSize - 1) / PDF_RANGE_DOWNLOAD_BLOCK_SIZE) * PDF_RANGE_DOWNLOAD_BLOCK_SIZE;
     if (!this.isDataAvailable(tailOffset, this.fileSize - tailOffset)) {
@@ -965,9 +1137,29 @@ class PdfRangeCache {
    */
   addData(offset, data) {
     if (data.length === 0) return;
-    this.chunks.push({ offset, data });
+    const missing = this.missingRanges(offset, data.length);
+    if (missing.length === 0) return;
+    for (const range of missing) {
+      const start = range.offset - offset;
+      const end = range.end - offset;
+      // Retain a whole new payload without copying. A trimmed view would keep
+      // the overlapping bytes of its original backing buffer alive, so copy it.
+      const payload = start === 0 && end === data.length && data.byteLength === data.buffer.byteLength
+        ? data
+        : data.slice(start, end);
+      const chunk = { offset: range.offset, data: payload };
+      if (this.chunks.length === 0 || this.chunks[this.chunks.length - 1].offset < chunk.offset) {
+        this.chunks.push(chunk);
+      } else {
+        this.chunks.splice(this._findRangeIndex(this.chunks, chunk.offset) + 1, 0, chunk);
+      }
+      if (!this.payloadBuffers.has(payload.buffer)) {
+        this.payloadBuffers.add(payload.buffer);
+        this.payloadBytes += payload.buffer.byteLength;
+      }
+      this.bytesCached += payload.length;
+    }
     this._addRange(offset, offset + data.length);
-    this.bytesCached = this.ranges.reduce((sum, range) => sum + range.end - range.offset, 0);
     invokeCallback(this.progressCallbackId, this.bytesCached, this.fileSize || undefined);
   }
 
@@ -979,8 +1171,10 @@ class PdfRangeCache {
     const data = this.fullData;
     this.fullData = null;
     this.chunks = [];
-    this.ranges = [];
+    this.ranges = new PdfSparseRangeIndex();
     this.bytesCached = 0;
+    this.payloadBytes = 0;
+    this.payloadBuffers.clear();
     return data;
   }
 
@@ -989,18 +1183,7 @@ class PdfRangeCache {
    * @param {number} end
    */
   _addRange(offset, end) {
-    const ranges = [...this.ranges, { offset, end }].sort((a, b) => a.offset - b.offset);
-    /** @type {ByteRange[]} */
-    const merged = [];
-    for (const range of ranges) {
-      const last = merged[merged.length - 1];
-      if (!last || range.offset > last.end) {
-        merged.push({ offset: range.offset, end: range.end });
-      } else {
-        last.end = Math.max(last.end, range.end);
-      }
-    }
-    this.ranges = merged;
+    this.ranges.add(offset, end);
   }
 
   /**
@@ -1015,11 +1198,9 @@ class PdfRangeCache {
     const dst = new Uint8Array(Pdfium.memory.buffer, pBuf, size);
     let copied = 0;
     let position = offset;
+    let chunkIndex = this._findRangeIndex(this.chunks, offset);
     while (copied < size) {
-      const chunk = this.chunks.find((candidate) => {
-        const end = candidate.offset + candidate.data.length;
-        return position >= candidate.offset && position < end;
-      });
+      const chunk = this.chunks[chunkIndex++];
       if (!chunk) return 0;
 
       const chunkOffset = position - chunk.offset;
@@ -1037,11 +1218,48 @@ class PdfRangeCache {
    * @returns {Promise<boolean>} true if range access is usable; false if a complete HTTP 200 body is cached.
    */
   async download(offset, size) {
-    if (this.fullData !== null) return false;
-    const range = this.blockAlignedRange(offset, size);
-    if (!range || this.isDataAvailable(range.offset, range.end - range.offset)) return true;
+    this.throwIfCancelled();
+    while (!this.hasCompleteResponse) {
+      this.throwIfCancelled();
+      const range = this.blockAlignedRange(offset, size);
+      if (!range) return true;
+      const missing = this.missingRanges(range.offset, range.end - range.offset);
+      if (missing.length === 0) return true;
 
-    const response = await fetch(this.url, {
+      const overlapping = [...this.pendingDownloads].filter((pending) =>
+        missing.some((part) => pending.offset < part.end && part.offset < pending.end));
+      if (overlapping.length !== 0) {
+        // Recheck coverage after the shared work finishes: another caller may
+        // have filled the rest, or a server may have returned the whole PDF.
+        await Promise.all(overlapping.map((pending) => pending.promise));
+        this.throwIfCancelled();
+        continue;
+      }
+
+      // Reserve before starting fetch, including for reentrant custom fetches.
+      // Download holes sequentially so splitting around cached blocks does not
+      // turn one request into an unbounded batch of simultaneous transfers.
+      const pending = { ...missing[0], promise: null };
+      pending.promise = Promise.resolve()
+        .then(() => this._downloadRange(pending))
+        .finally(() => this.pendingDownloads.delete(pending));
+      this.pendingDownloads.add(pending);
+      await pending.promise;
+    }
+    this.throwIfCancelled();
+    return false;
+  }
+
+  /**
+   * @param {ByteRange} range
+   * @returns {Promise<boolean>}
+   */
+  async _downloadRange(range) {
+    this.throwIfCancelled();
+    if (this.hasCompleteResponse) return false;
+
+    const response = await this._wait(fetch(this.url, {
+      signal: this.abortController.signal,
       headers: {
         ...this.headers,
         Range: `bytes=${range.offset}-${range.end - 1}`,
@@ -1049,14 +1267,21 @@ class PdfRangeCache {
       mode: 'cors',
       credentials: this.fetchCredentials,
       redirect: 'follow',
-    });
+    }));
+    this.throwIfCancelled();
+    if (this.hasCompleteResponse) return false;
     if (response.status === 200) {
-      const data = new Uint8Array(await response.arrayBuffer());
+      const data = new Uint8Array(await this._wait(response.arrayBuffer()));
+      this.throwIfCancelled();
+      if (this.hasCompleteResponse) return false;
       this.fileSize = data.length;
       // The complete response replaces any earlier partial payloads.
       this.chunks = [];
-      this.ranges = [];
+      this.ranges = new PdfSparseRangeIndex();
       this.bytesCached = 0;
+      this.payloadBytes = 0;
+      this.payloadBuffers.clear();
+      this.hasCompleteResponse = true;
       this.fullData = data.buffer;
       this.addData(0, data);
       return false;
@@ -1068,18 +1293,40 @@ class PdfRangeCache {
 
     const contentRange = response.headers.get('content-range');
     let start = range.offset;
+    let end = range.end;
     let total = this.fileSize;
     const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange);
-    if (match && match[3] !== '*') {
+    if (match) {
       start = parseInt(match[1], 10);
-      total = parseInt(match[3], 10);
+      end = parseInt(match[2], 10) + 1;
+      total = match[3] === '*' ? await this.ensureFileSize() : parseInt(match[3], 10);
     } else {
+      if (contentRange) throw new Error('Invalid PDF Content-Range response');
+      // Some CORS servers do not expose Content-Range. Preserve the existing
+      // HEAD fallback, but still require the expected number of body bytes.
       total = await this.ensureFileSize();
+      end = Math.min(end, total);
+    }
+    this.throwIfCancelled();
+    if (this.hasCompleteResponse) return false;
+    if (!Number.isSafeInteger(total) || total <= 0 ||
+        start !== range.offset || end <= start || end > range.end || end > total ||
+        (this.fileSize > 0 && this.fileSize !== total)) {
+      throw new Error('PDF range response does not match the requested bytes');
     }
 
-    const data = new Uint8Array(await response.arrayBuffer());
+    const data = new Uint8Array(await this._wait(response.arrayBuffer()));
+    this.throwIfCancelled();
     // A concurrently completed full response already owns all of these bytes.
-    if (this.fullData !== null) return false;
+    if (this.hasCompleteResponse) return false;
+    // Disjoint responses can both pass header validation before either body
+    // arrives. Check again before accepting bytes from a different revision.
+    if (this.fileSize > 0 && this.fileSize !== total) {
+      throw new Error('PDF range response file size changed during download');
+    }
+    if (data.length !== end - start) {
+      throw new Error(`Incomplete PDF range response: expected ${end - start} bytes, received ${data.length}`);
+    }
     this.fileSize = total;
     this.addData(start, data);
     return true;
@@ -1156,6 +1403,7 @@ async function loadDocumentFromUrlWithRangeAccess(params) {
     if (fileAvailPtr) Pdfium.wasmExports.free(fileAvailPtr);
     if (downloadHintsPtr) Pdfium.wasmExports.free(downloadHintsPtr);
     if (fileAccessPtr) Pdfium.wasmExports.free(fileAccessPtr);
+    cache.dispose();
   };
 
   try {
@@ -1265,16 +1513,25 @@ async function loadDocumentFromUrlWithRangeAccess(params) {
 /**
  * @param {number} docHandle
  * @param {number} pageIndex
+ * @param {PdfDocumentLifetime|(function():void)|undefined} assertActiveOrLifetime
  */
-async function _ensurePageAvailable(docHandle, pageIndex) {
+async function _ensurePageAvailable(docHandle, pageIndex, assertActiveOrLifetime) {
+  const assertActive = typeof assertActiveOrLifetime === 'function'
+    ? assertActiveOrLifetime
+    : () => assertActiveOrLifetime?.assertOpen();
+  assertActive();
   const availability = rangeDocumentAvailabilities[docHandle];
   if (!availability) return;
 
   const result = await _waitForPdfAvailability(
     availability.cache,
     () => Pdfium.wasmExports.FPDFAvail_IsPageAvail(availability.avail, pageIndex, availability.downloadHintsPtr),
-    availability.takeSegments
+    availability.takeSegments,
+    [PDF_DATA_AVAIL],
+    PDF_DATA_ERROR,
+    assertActive,
   );
+  assertActive();
   if (result === PDF_DATA_ERROR) {
     throw new Error(`Failed to make PDF page ${pageIndex} data available`);
   }
@@ -1286,6 +1543,7 @@ async function _ensurePageAvailable(docHandle, pageIndex) {
  * @param {function():ByteRange[]} takeSegments
  * @param {number[]} availableResults
  * @param {number} errorResult
+ * @param {function():void} assertActive
  * @returns {Promise<number>}
  */
 async function _waitForPdfAvailability(
@@ -1293,9 +1551,12 @@ async function _waitForPdfAvailability(
   check,
   takeSegments,
   availableResults = [PDF_DATA_AVAIL],
-  errorResult = PDF_DATA_ERROR
+  errorResult = PDF_DATA_ERROR,
+  assertActive = () => {},
 ) {
   for (let i = 0; i < 1000; i++) {
+    assertActive();
+    cache.throwIfCancelled?.();
     const result = check();
     const segments = takeSegments();
     if (availableResults.includes(result)) return result;
@@ -1303,11 +1564,15 @@ async function _waitForPdfAvailability(
     if (result !== PDF_DATA_NOTAVAIL && result !== PDF_FORM_NOTAVAIL) return result;
     if (segments.length === 0) {
       const segment = await cache.nextUnhintedBlock();
+      assertActive();
+      cache.throwIfCancelled?.();
       if (!segment) {
         return availableResults[0];
       }
       const size = segment.end - segment.offset;
       const rangeUsable = await cache.download(segment.offset, size);
+      assertActive();
+      cache.throwIfCancelled?.();
       if (!rangeUsable && !cache.isDataAvailable(0, cache.fileSize)) {
         throw new Error('PDF range response did not expose usable Content-Range metadata');
       }
@@ -1317,6 +1582,8 @@ async function _waitForPdfAvailability(
       for (const missing of cache.missingRanges(segment.offset, segment.end - segment.offset)) {
         const size = missing.end - missing.offset;
         const rangeUsable = await cache.download(missing.offset, size);
+        assertActive();
+        cache.throwIfCancelled?.();
         // PDFium's hints can extend past EOF; a complete response is sufficient.
         if (!rangeUsable && !cache.isDataAvailable(0, cache.fileSize)) {
           throw new Error('PDF range response did not expose usable Content-Range metadata');
@@ -1352,40 +1619,209 @@ function _mergeDownloadSegments(segments) {
   return merged;
 }
 
+/** @type {Map<number, {buffer: number, size: number, fileName: string|null, dispose: function():void}>} */
+const documentDataSources = new Map();
+let nextDocumentDataSourceId = 0;
+
+/**
+ * Register one backing source for all password attempts of a pending open.
+ * The successful document takes ownership; a failed or abandoned open releases the source explicitly.
+ * @param {{data: ArrayBuffer}} params
+ */
+function registerDocumentData({ data }) {
+  const sourceId = ++nextDocumentDataSourceId;
+  const size = data.byteLength;
+  let buffer = 0;
+  let fileName = null;
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    documentDataSources.delete(sourceId);
+    if (buffer) Pdfium.wasmExports.free(buffer);
+    if (fileName) fileSystem.unregisterFile(fileName);
+  };
+  try {
+    if (size < 1024 * 1024) {
+      buffer = Pdfium.wasmExports.malloc(Math.max(size, 1));
+      if (!buffer) throw new Error(`Failed to allocate memory for PDF data (${size} bytes)`);
+      new Uint8Array(Pdfium.memory.buffer, buffer, size).set(new Uint8Array(data));
+    } else {
+      // Distinct opens must not overwrite or unregister another document's lazy reads.
+      fileName = `/tmp/pdfrx-data-${sourceId}.pdf`;
+      fileSystem.registerFileWithData(fileName, data);
+    }
+    documentDataSources.set(sourceId, { buffer, size, fileName, dispose });
+    return { sourceId };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+/** @param {{sourceId: number}} params */
+function releaseDocumentData({ sourceId }) {
+  documentDataSources.get(sourceId)?.dispose();
+  return {};
+}
+
+/**
+ * Password failures leave the pending source registered, without allocating or copying it again.
+ * @param {{sourceId: number, password?: string, useProgressiveLoading?: boolean}} params
+ */
+function loadDocumentFromRegisteredData({ sourceId, password, useProgressiveLoading }) {
+  const source = documentDataSources.get(sourceId);
+  if (!source) throw new Error('PDF data source has already been released or opened');
+  let passwordPtr = 0;
+  let fileNamePtr = 0;
+  let docHandle = 0;
+  try {
+    passwordPtr = StringUtils.allocateUTF8(password || '');
+    if (source.fileName) {
+      fileNamePtr = StringUtils.allocateUTF8(source.fileName);
+      docHandle = Pdfium.wasmExports.FPDF_LoadDocument(fileNamePtr, passwordPtr);
+    } else {
+      docHandle = Pdfium.wasmExports.FPDF_LoadMemDocument(source.buffer, source.size, passwordPtr);
+    }
+  } finally {
+    StringUtils.freeUTF8(passwordPtr);
+    StringUtils.freeUTF8(fileNamePtr);
+  }
+
+  try {
+    // On initialization failure _loadDocument releases its own form resources.
+    // Keep the source alive until the native document has been closed below.
+    const result = _loadDocument(docHandle, useProgressiveLoading, () => {});
+    if (docHandle) {
+      disposers[docHandle] = source.dispose;
+      documentDataSources.delete(sourceId);
+    }
+    return result;
+  } catch (error) {
+    try {
+      if (docHandle) Pdfium.wasmExports.FPDF_CloseDocument(docHandle);
+    } finally {
+      delete missingFonts[docHandle];
+      source.dispose();
+    }
+    throw error;
+  }
+}
+
 /**
  * @param {{data: ArrayBuffer, password: string|undefined, useProgressiveLoading: boolean|undefined}} params
  */
 function loadDocumentFromData(params) {
-  const data = params.data;
-  const password = params.password || '';
-  const useProgressiveLoading = params.useProgressiveLoading;
-
-  const sizeThreshold = 1024 * 1024; // 1MB
-  if (data.byteLength < sizeThreshold) {
-    const buffer = Pdfium.wasmExports.malloc(data.byteLength);
-    if (buffer === 0) {
-      throw new Error('Failed to allocate memory for PDF data (${data.byteLength} bytes)');
-    }
-    new Uint8Array(Pdfium.memory.buffer, buffer, data.byteLength).set(new Uint8Array(data));
-    const passwordPtr = StringUtils.allocateUTF8(password);
-    const docHandle = Pdfium.wasmExports.FPDF_LoadMemDocument(buffer, data.byteLength, passwordPtr);
-    StringUtils.freeUTF8(passwordPtr);
-    return _loadDocument(docHandle, useProgressiveLoading, () => Pdfium.wasmExports.free(buffer));
+  const { sourceId } = registerDocumentData(params);
+  try {
+    return loadDocumentFromRegisteredData({
+      sourceId,
+      password: params.password,
+      useProgressiveLoading: params.useProgressiveLoading,
+    });
+  } finally {
+    // Success transfers the source to the document; failure still owns it here.
+    releaseDocumentData({ sourceId });
   }
-
-  const tempFileName = params.url ?? '/tmp/temp.pdf';
-  fileSystem.registerFileWithData(tempFileName, data);
-
-  const fileNamePtr = StringUtils.allocateUTF8(tempFileName);
-  const passwordPtr = StringUtils.allocateUTF8(password);
-  const docHandle = Pdfium.wasmExports.FPDF_LoadDocument(fileNamePtr, passwordPtr);
-  StringUtils.freeUTF8(passwordPtr);
-  StringUtils.freeUTF8(fileNamePtr);
-  return _loadDocument(docHandle, useProgressiveLoading, () => fileSystem.unregisterFile(tempFileName));
 }
 
 /** @type {Object<number, function():void>} */
 const disposers = {};
+
+/** @type {Map<number, PdfDocumentLifetime>} */
+const documentLifetimes = new Map();
+/** @type {Map<number, PdfDocumentLifetime>} */
+const pageLifetimes = new Map();
+let nextDocumentId = 0;
+
+/** Owns a native document until every operation that borrowed it has unwound. */
+class PdfDocumentLifetime {
+  constructor(docHandle, formHandle, formInfo) {
+    this.docHandle = docHandle;
+    this.formHandle = formHandle;
+    this.formInfo = formInfo;
+    this.documentId = ++nextDocumentId;
+    this.activeOperations = 0;
+    this.closing = false;
+    this.pages = new Set();
+    this.closePromise = null;
+    documentLifetimes.set(docHandle, this);
+  }
+
+  assertOpen() {
+    if (this.closing || documentLifetimes.get(this.docHandle) !== this) {
+      throw new Error('PDF document is closed');
+    }
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    this.closePromise = new Promise((resolve, reject) => {
+      this.resolveClose = resolve;
+      this.rejectClose = reject;
+    });
+    renderQueue.cancelDocument(this.docHandle, {
+      documentId: this.documentId,
+      error: new Error('PDF document is closed'),
+    });
+    rangeDocumentAvailabilities[this.docHandle]?.cache.cancel();
+    if (this.activeOperations === 0) this._finishClose();
+    return this.closePromise;
+  }
+
+  _finishClose() {
+    const { docHandle } = this;
+    try {
+      for (const pageHandle of this.pages) {
+        pageLifetimes.delete(pageHandle);
+        Pdfium.wasmExports.FPDF_ClosePage(pageHandle);
+      }
+      this.pages.clear();
+      if (this.formHandle) {
+        try { Pdfium.wasmExports.FPDFDOC_ExitFormFillEnvironment(this.formHandle); } catch (_) {}
+      }
+      Pdfium.wasmExports.free(this.formInfo);
+      try {
+        Pdfium.wasmExports.FPDF_CloseDocument(docHandle);
+      } finally {
+        disposers[docHandle]?.();
+      }
+      this.resolveClose({ message: 'Document closed' });
+    } catch (error) {
+      this.rejectClose(error);
+    } finally {
+      documentLifetimes.delete(docHandle);
+      delete disposers[docHandle];
+      delete missingFonts[docHandle];
+    }
+  }
+}
+
+function _getDocumentLifetime(params) {
+  const lifetime = documentLifetimes.get(params.docHandle);
+  if (!lifetime || (params.documentId != null && params.documentId !== lifetime.documentId)) {
+    throw new Error('PDF document is closed');
+  }
+  lifetime.assertOpen();
+  return lifetime;
+}
+
+async function _withDocumentOperation(params, operation) {
+  const lifetime = _getDocumentLifetime(params);
+  lifetime.activeOperations++;
+  try {
+    const result = await operation(lifetime);
+    if (lifetime.closing) {
+      result?.result?.imageBitmap?.close();
+    }
+    lifetime.assertOpen();
+    return result;
+  } finally {
+    lifetime.activeOperations--;
+    if (lifetime.closing && lifetime.activeOperations === 0) lifetime._finishClose();
+  }
+}
 
 /** @typedef {{face: string, weight: number, italic: boolean, charset: number, pitch_family: number}} FontQuery
  * @typedef {Object<string, FontQuery>} FontQueries
@@ -1411,12 +1847,22 @@ function _updateMissingFonts(docHandle) {
   return result;
 }
 
+function _captureMissingFonts(fonts, operation) {
+  const previous = lastMissingFonts;
+  lastMissingFonts = fonts;
+  try {
+    return operation();
+  } finally {
+    lastMissingFonts = previous;
+  }
+}
+
 function _resetMissingFonts() {
   missingFonts = {};
 }
 
 /**
- * @typedef {{docHandle: number,permissions: number, securityHandlerRevision: number, pages: PdfPage[], formHandle: number, formInfo: number, missingFonts: FontQueries}} PdfDocument
+ * @typedef {{docHandle: number, documentId: number, permissions: number, securityHandlerRevision: number, pages: PdfPage[], formHandle: number, formInfo: number, missingFonts: FontQueries}} PdfDocument
  * @typedef {{pageIndex: number, width: number, height: number, rotation: number, isLoaded: boolean, bbLeft: number, bbBottom: number}} PdfPage
  * @typedef {{errorCode: number, errorCodeStr: string|undefined, message: string}} PdfError
  */
@@ -1470,10 +1916,12 @@ function _loadDocument(docHandle, useProgressiveLoading, onDispose) {
       }
     }
     disposers[docHandle] = onDispose;
+    const lifetime = new PdfDocumentLifetime(docHandle, formHandle, formInfo);
     _updateMissingFonts(docHandle);
 
     return {
       docHandle: docHandle,
+      documentId: lifetime.documentId,
       permissions: permissions,
       securityHandlerRevision: securityHandlerRevision,
       pages: pages,
@@ -1487,6 +1935,7 @@ function _loadDocument(docHandle, useProgressiveLoading, onDispose) {
     } catch (e) {}
     Pdfium.wasmExports.free(formInfo);
     delete disposers[docHandle];
+    documentLifetimes.delete(docHandle);
     onDispose();
     throw e;
   }
@@ -1524,7 +1973,7 @@ function _loadPagesInLimitedTime(docHandle, pagesLoadedCountSoFar, maxPageCountT
  * @param {number[]} loadedPageIndices
  * @param {number|null} maxPageCountToLoadAdditionally
  * @param {number} timeoutMs
- * @returns {Promise<PdfPage[]>}
+ * @returns {Promise<{pages: PdfPage[], missingFonts: Object}>}
  */
 async function _loadPagesInLimitedTimeAsync(
   docHandle,
@@ -1532,19 +1981,25 @@ async function _loadPagesInLimitedTimeAsync(
   loadedPageIndices,
   maxPageCountToLoadAdditionally,
   timeoutMs,
+  lifetime,
 ) {
   const pageCount = Pdfium.wasmExports.FPDF_GetPageCount(docHandle);
   const loadedPages = new Set(loadedPageIndices);
   const t = timeoutMs != null ? Date.now() + timeoutMs : null;
   /** @type {PdfPage[]} */
   const pages = [];
-  _resetMissingFonts();
+  const fonts = {};
   for (let i = pagesLoadedCountSoFar; i < pageCount; i++) {
     if (loadedPages.has(i)) {
       continue;
     }
-    await _ensurePageAvailable(docHandle, i);
-    pages.push(_loadPageMetadata(docHandle, i));
+    await _ensurePageAvailable(docHandle, i, lifetime);
+    lifetime.assertOpen();
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, i)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
     if (maxPageCountToLoadAdditionally != null && pages.length >= maxPageCountToLoadAdditionally) {
       break;
     }
@@ -1552,8 +2007,7 @@ async function _loadPagesInLimitedTimeAsync(
       break;
     }
   }
-  _updateMissingFonts(docHandle);
-  return pages;
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -1562,26 +2016,30 @@ async function _loadPagesInLimitedTimeAsync(
  * @param {number} docHandle
  * @param {number[]} pageIndices
  * @param {number} timeoutMs
- * @returns {Promise<PdfPage[]>}
+ * @returns {Promise<{pages: PdfPage[], missingFonts: Object}>}
  */
-async function _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, timeoutMs) {
+async function _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, timeoutMs, lifetime) {
   const pageCount = Pdfium.wasmExports.FPDF_GetPageCount(docHandle);
   const t = Date.now() + timeoutMs;
   /** @type {PdfPage[]} */
   const pages = [];
-  _resetMissingFonts();
+  const fonts = {};
   for (const i of pageIndices) {
     if (i < 0 || i >= pageCount) {
       continue;
     }
-    await _ensurePageAvailable(docHandle, i);
-    pages.push(_loadPageMetadata(docHandle, i));
+    await _ensurePageAvailable(docHandle, i, lifetime);
+    lifetime.assertOpen();
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, i)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
     if (Date.now() > t) {
       break;
     }
   }
-  _updateMissingFonts(docHandle);
-  return pages;
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -1591,12 +2049,15 @@ async function _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, timeou
  * @param {{docHandle: number, firstPageIndex: number, loadedPageIndices: number[], pageIndices?: number[], loadUnitDuration: number}} params
  * @returns {{pages: PdfPage[], missingFonts: FontQueries}}
  */
-async function loadPagesProgressively(params) {
+function loadPagesProgressively(params) {
+  return _withDocumentOperation(params, (lifetime) => _loadPagesProgressively(params, lifetime));
+}
+
+async function _loadPagesProgressively(params, lifetime) {
   const { docHandle, firstPageIndex, loadedPageIndices, pageIndices, loadUnitDuration } = params;
-  const pages = pageIndices
-    ? await _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, loadUnitDuration)
-    : await _loadPagesInLimitedTimeAsync(docHandle, firstPageIndex, loadedPageIndices, null, loadUnitDuration);
-  return { pages, missingFonts: missingFonts[docHandle] };
+  return pageIndices
+    ? await _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, loadUnitDuration, lifetime)
+    : await _loadPagesInLimitedTimeAsync(docHandle, firstPageIndex, loadedPageIndices, null, loadUnitDuration, lifetime);
 }
 
 /**
@@ -1604,7 +2065,11 @@ async function loadPagesProgressively(params) {
  * @param {{docHandle: number, pageIndices: number[]|undefined, currentPagesCount: number}} params
  * @returns {{pages: PdfPage[], missingFonts: FontQueries}}
  */
-async function reloadPages(params) {
+function reloadPages(params) {
+  return _withDocumentOperation(params, (lifetime) => _reloadPages(params, lifetime));
+}
+
+async function _reloadPages(params, lifetime) {
   const { docHandle, pageIndices, currentPagesCount } = params;
   /** @type {PdfPage[]} */
   const pages = [];
@@ -1630,12 +2095,17 @@ async function reloadPages(params) {
     }
   }
 
-  _resetMissingFonts();
+  const fonts = {};
   for (const pageIndex of indicesToLoad) {
-    await _ensurePageAvailable(docHandle, pageIndex);
-    pages.push(_loadPageMetadata(docHandle, pageIndex));
+    await _ensurePageAvailable(docHandle, pageIndex, lifetime);
+    lifetime.assertOpen();
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, pageIndex)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
   }
-  return { pages, missingFonts: missingFonts[docHandle] };
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -1671,20 +2141,14 @@ function _loadPageMetadata(docHandle, pageIndex) {
 }
 
 /**
- * @param {{formHandle: number, formInfo: number, docHandle: number}} params
+ * @param {{docHandle: number, documentId?: number}} params
  */
 function closeDocument(params) {
-  if (params.formHandle) {
-    try {
-      Pdfium.wasmExports.FPDFDOC_ExitFormFillEnvironment(params.formHandle);
-    } catch (e) {}
+  const lifetime = documentLifetimes.get(params.docHandle);
+  if (!lifetime || (params.documentId != null && params.documentId !== lifetime.documentId)) {
+    return { message: 'Document closed' };
   }
-  Pdfium.wasmExports.free(params.formInfo);
-  Pdfium.wasmExports.FPDF_CloseDocument(params.docHandle);
-  disposers[params.docHandle]();
-  delete disposers[params.docHandle];
-  delete missingFonts[params.docHandle];
-  return { message: 'Document closed' };
+  return lifetime.close();
 }
 
 /**
@@ -1697,6 +2161,7 @@ function closeDocument(params) {
  * @return {OutlineNode[]}
  */
 function loadOutline(params) {
+  _getDocumentLifetime(params);
   return {
     outline: _getOutlineNodeSiblings(
       Pdfium.wasmExports.FPDFBookmark_GetFirstChild(params.docHandle, null),
@@ -1733,21 +2198,190 @@ function _getOutlineNodeSiblings(bookmark, docHandle) {
  * @param {{docHandle: number, pageIndex: number}} params
  * @return {number} Page handle
  */
-async function loadPage(params) {
-  await _ensurePageAvailable(params.docHandle, params.pageIndex);
+function loadPage(params) {
+  return _withDocumentOperation(params, (lifetime) => _loadPage(params, lifetime));
+}
+
+async function _loadPage(params, lifetime) {
+  await _ensurePageAvailable(params.docHandle, params.pageIndex, lifetime);
+  lifetime.assertOpen();
   const pageHandle = Pdfium.wasmExports.FPDF_LoadPage(params.docHandle, params.pageIndex);
   if (!pageHandle) {
     throw new Error(`Failed to load page ${params.pageIndex} from document ${params.docHandle}`);
   }
-  return { pageHandle: pageHandle };
+  lifetime.pages.add(pageHandle);
+  pageLifetimes.set(pageHandle, lifetime);
+  return { pageHandle: pageHandle, documentId: lifetime.documentId };
 }
 
 /**
- * @param {{pageHandle: number}} params
+ * @param {{pageHandle: number, documentId?: number}} params
  */
 function closePage(params) {
-  Pdfium.wasmExports.FPDF_ClosePage(params.pageHandle);
+  const lifetime = pageLifetimes.get(params.pageHandle);
+  if (lifetime && (params.documentId == null || params.documentId === lifetime.documentId)) {
+    lifetime.pages.delete(params.pageHandle);
+    pageLifetimes.delete(params.pageHandle);
+    Pdfium.wasmExports.FPDF_ClosePage(params.pageHandle);
+  }
   return { message: 'Page closed' };
+}
+
+/**
+ * Serializes ready render work while letting range downloads progress independently.
+ * Each dispatch yields to worker messages, including cancellation and visible-page requests.
+ * A synchronous PDFium render cannot be interrupted by an incoming worker message.
+ */
+class PdfRenderQueue {
+  constructor(prepare, render, schedule = _scheduleRenderTask) {
+    this.prepare = prepare;
+    this.render = render;
+    this.schedule = schedule;
+    this.queues = [new Map(), new Map(), new Map()];
+    this.jobs = new Set();
+    this.requests = new Map();
+    this.scheduled = false;
+    this.nextOrder = 0;
+    this.priorityOvertakes = 0;
+  }
+
+  enqueue(params, lifetime) {
+    if (params.renderId != null && this.requests.has(params.renderId)) {
+      return Promise.reject(new Error('Duplicate pending render request'));
+    }
+    return new Promise((resolve, reject) => {
+      const priority = params.priority === 0 || params.priority === 2 ? params.priority : 1;
+      const documentId = lifetime?.documentId ?? params.documentId;
+      const job = {
+        params,
+        lifetime,
+        documentId,
+        priority,
+        resolve,
+        reject,
+        ready: false,
+        cancelled: false,
+        settled: false,
+      };
+      job.assertActive = () => {
+        if (job.cancelled) throw new Error('PDF page rendering was cancelled');
+        job.lifetime?.assertOpen();
+      };
+      this.jobs.add(job);
+      if (params.renderId != null) this.requests.set(params.renderId, job);
+      this._queue(job);
+    });
+  }
+
+  cancel(renderIds) {
+    for (const id of renderIds) {
+      const job = this.requests.get(id);
+      if (job) this._cancel(job);
+    }
+  }
+
+  cancelDocument(docHandle, { documentId, error } = {}) {
+    for (const job of [...this.jobs]) {
+      if (job.params.docHandle !== docHandle) continue;
+      if (documentId != null && job.documentId != null && job.documentId !== documentId) continue;
+      if (error !== undefined) {
+        job.cancelled = true;
+        this._finish(job, null, error);
+      } else {
+        this._cancel(job);
+      }
+    }
+  }
+
+  _cancel(job) {
+    job.cancelled = true;
+    this._finish(job, { cancelled: true });
+  }
+
+  _finish(job, result, error) {
+    if (job.settled) return;
+    job.settled = true;
+    this.queues[job.priority].delete(job);
+    this.jobs.delete(job);
+    if (job.params.renderId != null) this.requests.delete(job.params.renderId);
+    if (error !== undefined) job.reject(error);
+    else job.resolve(result);
+  }
+
+  _queue(job) {
+    if (job.settled) return;
+    job.order = this.nextOrder++;
+    this.queues[job.priority].set(job, job);
+    this._schedule();
+  }
+
+  _schedule() {
+    if (this.scheduled || !this.queues.some((queue) => queue.size)) return;
+    this.scheduled = true;
+    this.schedule(() => {
+      this.scheduled = false;
+      this._dispatch();
+    });
+  }
+
+  _dispatch() {
+    const candidates = this.queues.map((queue) => queue.values().next().value).filter(Boolean);
+    if (!candidates.length) return;
+    const oldest = candidates.reduce((a, b) => a.order < b.order ? a : b);
+    // Allow at most eight priority overtakes before serving the oldest ready work.
+    const job = this.priorityOvertakes >= 8 ? oldest : candidates[0];
+    this.priorityOvertakes = job === oldest ? 0 : this.priorityOvertakes + 1;
+    this.queues[job.priority].delete(job);
+    try {
+      if (!job.ready) {
+        // Preparation can await HTTP. It must not hold up ready work from another page/document.
+        Promise.resolve(this.prepare(job)).then(() => {
+          job.ready = true;
+          this._queue(job);
+        }, (error) => this._finish(job, null, error));
+      } else {
+        const result = this.render(job);
+        this._finish(job, result);
+      }
+    } catch (error) {
+      this._finish(job, null, error);
+    }
+    this._schedule();
+  }
+}
+
+let renderTaskChannel;
+let renderTaskCallback;
+function _scheduleRenderTask(callback) {
+  // MessageChannel avoids the minimum delay applied to deeply nested setTimeout calls.
+  if (typeof MessageChannel === 'undefined') {
+    setTimeout(callback, 0);
+    return;
+  }
+  if (!renderTaskChannel) {
+    renderTaskChannel = new MessageChannel();
+    renderTaskChannel.port1.onmessage = () => {
+      const task = renderTaskCallback;
+      renderTaskCallback = null;
+      task();
+    };
+  }
+  renderTaskCallback = callback;
+  renderTaskChannel.port2.postMessage(null);
+}
+
+const renderQueue = new PdfRenderQueue(
+  (job) => _ensurePageAvailable(job.params.docHandle, job.params.pageIndex, job.assertActive),
+  (job) => { job.assertActive(); return _renderPage(job.params); },
+);
+
+function renderPage(params) {
+  return _withDocumentOperation(params, (lifetime) => renderQueue.enqueue(params, lifetime));
+}
+
+function cancelRender(params) {
+  renderQueue.cancel(params.renderIds ?? []);
+  return { cancelled: true };
 }
 
 /**
@@ -1768,13 +2402,55 @@ function closePage(params) {
  * formHandle: number
  * }} params
  * @returns {{
- * imageData: ArrayBuffer,
+ * imageData: ArrayBuffer|null,
  * width: number,
  * height: number,
  * missingFonts: FontQueries
  * }}
  */
-async function renderPage(params) {
+function _renderPage(params) {
+  const fonts = {};
+  return _captureMissingFonts(fonts, () => _renderPageWithFonts(params, fonts));
+}
+
+// Match PdfDarkModeToneCurve.transformRgb. The 511 samples come from the Dart caller.
+function applyToneCurve(page, samples) {
+  const api = Pdfium.wasmExports;
+  const scratch = api.malloc(16);
+  if (!scratch) throw new Error('Failed to allocate color components');
+  try {
+    const objects = [];
+    for (let i = 0, n = api.FPDFPage_CountObjects(page); i < n; i++) objects.push(api.FPDFPage_GetObject(page, i));
+    const visited = new Set();
+    while (objects.length) {
+      const obj = objects.pop();
+      if (!obj || visited.has(obj)) continue;
+      visited.add(obj);
+      const type = api.FPDFPageObj_GetType(obj);
+      if (type === 5) { // FPDF_PAGEOBJ_FORM
+        for (let i = 0, n = api.FPDFFormObj_CountObjects(obj); i < n; i++) objects.push(api.FPDFFormObj_GetObject(obj, i));
+      } else if (type === 1 || type === 2) { // FPDF_PAGEOBJ_TEXT or FPDF_PAGEOBJ_PATH
+        recolor(obj, api.FPDFPageObj_GetFillColor, api.FPDFPageObj_SetFillColor);
+        recolor(obj, api.FPDFPageObj_GetStrokeColor, api.FPDFPageObj_SetStrokeColor);
+      }
+    }
+  } finally {
+    api.free(scratch);
+  }
+
+  function recolor(obj, read, write) {
+    if (!read(obj, scratch, scratch + 4, scratch + 8, scratch + 12)) return;
+    const [r, g, b, a] = new Uint32Array(Pdfium.memory.buffer, scratch, 4);
+    const sum = Math.min(r, g, b) + Math.max(r, g, b);
+    const target = samples[sum];
+    const span = Math.min(sum, 510 - sum);
+    const scale = span ? Math.min(target, 510 - target) / span : 0;
+    const channel = c => Math.min(255, Math.max(0, Math.round((target + (2 * c - sum) * scale) / 2)));
+    write(obj, channel(r), channel(g), channel(b), a);
+  }
+}
+
+function _renderPageWithFonts(params, fonts) {
   const {
     docHandle,
     pageIndex,
@@ -1796,8 +2472,6 @@ async function renderPage(params) {
   let bitmap = 0;
 
   try {
-    _resetMissingFonts();
-    await _ensurePageAvailable(docHandle, pageIndex);
     pageHandle = Pdfium.wasmExports.FPDF_LoadPage(docHandle, pageIndex);
     if (!pageHandle) {
       throw new Error(`Failed to load page ${pageIndex} from document ${docHandle}`);
@@ -1823,6 +2497,7 @@ async function renderPage(params) {
 
     const pdfiumFlags =
       (flags & 0xffff) | (annotationRenderingMode !== PdfAnnotationRenderingMode_none ? FPDF_ANNOT : 0);
+    if (params.toneCurve) applyToneCurve(pageHandle, params.toneCurve);
     Pdfium.wasmExports.FPDF_RenderPageBitmap(bitmap, pageHandle, -x, -y, fullWidth, fullHeight, rotation, pdfiumFlags);
 
     if (formHandle && annotationRenderingMode == PdfAnnotationRenderingMode_annotationAndForms) {
@@ -1839,25 +2514,33 @@ async function renderPage(params) {
       );
     }
     const src = new Uint8Array(Pdfium.memory.buffer, bufferPtr, bufferSize);
-    let copiedBuffer = new ArrayBuffer(bufferSize);
-    let dest = new Uint8Array(copiedBuffer);
-    if (flags & premultipliedAlpha) {
+    if (params.invert) {
       for (let i = 0; i < src.length; i += 4) {
-        const a = src[i + 3];
-        dest[i] = (src[i] * a + 128) >> 8;
-        dest[i + 1] = (src[i + 1] * a + 128) >> 8;
-        dest[i + 2] = (src[i + 2] * a + 128) >> 8;
-        dest[i + 3] = a;
+        src[i] ^= 255;
+        src[i + 1] ^= 255;
+        src[i + 2] ^= 255;
       }
-    } else {
-      dest.set(src);
     }
-
-    // Preserve the raw rendering behavior for transparent and premultiplied images.
+    // The internal display hint is used only when Flutter does not need the raw pixels for resizing.
+    // Keep transparent/premultiplied images on the established raw path to preserve their alpha semantics.
     const useBitmap = (flags & 0x40000000) && !(flags & premultipliedAlpha) && (backgroundColor >>> 24) === 255;
     const imageBitmap = useBitmap ? _createImageBitmapFromBgra(src, width, height) : null;
-
-    _updateMissingFonts(docHandle);
+    let copiedBuffer = null;
+    if (!imageBitmap) {
+      copiedBuffer = new ArrayBuffer(bufferSize);
+      const dest = new Uint8Array(copiedBuffer);
+      if (flags & premultipliedAlpha) {
+        for (let i = 0; i < src.length; i += 4) {
+          const a = src[i + 3];
+          dest[i] = (src[i] * a + 128) >> 8;
+          dest[i + 1] = (src[i + 1] * a + 128) >> 8;
+          dest[i + 2] = (src[i + 2] * a + 128) >> 8;
+          dest[i + 3] = a;
+        }
+      } else {
+        dest.set(src);
+      }
+    }
 
     return {
       result: {
@@ -1865,14 +2548,14 @@ async function renderPage(params) {
         imageBitmap: imageBitmap,
         width: width,
         height: height,
-        missingFonts: missingFonts[docHandle],
+        missingFonts: fonts,
       },
-      transfer: imageBitmap ? [copiedBuffer, imageBitmap] : [copiedBuffer],
+      transfer: imageBitmap ? [imageBitmap] : [copiedBuffer],
     };
   } finally {
-    Pdfium.wasmExports.FPDF_ClosePage(pageHandle);
-    Pdfium.wasmExports.FPDFBitmap_Destroy(bitmap);
-    Pdfium.wasmExports.free(bufferPtr);
+    if (pageHandle) Pdfium.wasmExports.FPDF_ClosePage(pageHandle);
+    if (bitmap) Pdfium.wasmExports.FPDFBitmap_Destroy(bitmap);
+    if (bufferPtr) Pdfium.wasmExports.free(bufferPtr);
   }
 }
 
@@ -1912,15 +2595,134 @@ function _memset(ptr, value, num) {
   }
 }
 
+function loadStructTree(params) {
+  return _withDocumentOperation(params, async (lifetime) => {
+    await _ensurePageAvailable(params.docHandle, params.pageIndex, lifetime);
+    lifetime.assertOpen();
+    const fonts = {};
+    return _captureMissingFonts(fonts, () => {
+      const api = Pdfium.wasmExports;
+      const page = api.FPDF_LoadPage(params.docHandle, params.pageIndex);
+      if (!page) throw new Error('Could not load page structure');
+      try {
+        const tree = api.FPDF_StructTree_GetForPage(page);
+        if (!tree) return { roots: null, missingFonts: fonts };
+        try {
+          return { ...readStructure(api, tree, page, params.detail), missingFonts: fonts };
+        } finally {
+          api.FPDF_StructTree_Close(tree);
+        }
+      } finally {
+        api.FPDF_ClosePage(page);
+      }
+    });
+  });
+}
+
+function readStructure(api, tree, page, detail) {
+  const active = new Set();
+  function stringValue(getter, elementHandle) {
+    const size = getter(elementHandle, 0, 0);
+    if (size < 2) return null;
+    const ptr = api.malloc(size);
+    if (!ptr) throw new Error('Could not allocate structure metadata');
+    try {
+      if (getter(elementHandle, ptr, size) !== size) throw new Error('Could not read structure metadata');
+      return new TextDecoder('utf-16le').decode(new Uint8Array(api.memory.buffer, ptr, size - 2));
+    } finally {
+      api.free(ptr);
+    }
+  }
+
+  function element(elementHandle) {
+    if (active.size >= 256 || active.has(elementHandle)) throw new Error('Invalid or excessively deep structure tree');
+    active.add(elementHandle);
+    const children = [];
+    const count = api.FPDF_StructElement_CountChildren(elementHandle);
+    if (count < 0) throw new Error('Could not enumerate structure children');
+    for (let i = 0; i < count; i++) {
+      const child = api.FPDF_StructElement_GetChildAtIndex(elementHandle, i);
+      children.push(child ? element(child) : api.FPDF_StructElement_GetChildMarkedContentID(elementHandle, i));
+    }
+    active.delete(elementHandle);
+    return {
+      type: stringValue(api.FPDF_StructElement_GetType, elementHandle) ?? '',
+      actualText: stringValue(api.FPDF_StructElement_GetActualText, elementHandle),
+      altText: stringValue(api.FPDF_StructElement_GetAltText, elementHandle),
+      language: stringValue(api.FPDF_StructElement_GetLang, elementHandle),
+      children,
+    };
+  }
+
+  const roots = [], objects = [], chars = [];
+  const rootCount = api.FPDF_StructTree_CountChildren(tree);
+  if (rootCount < 0) throw new Error('Could not enumerate structure roots');
+  for (let i = 0; i < rootCount; i++) {
+    const root = api.FPDF_StructTree_GetChildAtIndex(tree, i);
+    if (root) roots.push(element(root));
+  }
+  if (detail === 'hierarchy' || !roots.length) return { roots, objects, chars };
+
+  const indices = new Map();
+  function visit(objectHandle, parent, depth) {
+    if (!objectHandle || depth > 256 || indices.has(objectHandle)) throw new Error('Could not identify a unique page object occurrence');
+    const index = objects.length;
+    indices.set(objectHandle, index);
+    objects.push([parent, api.FPDFPageObj_GetMarkedContentID(objectHandle)]);
+    if (api.FPDFPageObj_GetType(objectHandle) === 5) { // FPDF_PAGEOBJ_FORM
+      const count = api.FPDFFormObj_CountObjects(objectHandle);
+      if (count < 0) throw new Error('Could not enumerate Form objects');
+      for (let i = 0; i < count; i++) visit(api.FPDFFormObj_GetObject(objectHandle, i), index, depth + 1);
+    }
+  }
+  const count = api.FPDFPage_CountObjects(page);
+  if (count < 0) throw new Error('Could not enumerate page objects');
+  for (let i = 0; i < count; i++) visit(api.FPDFPage_GetObject(page, i), -1, 0);
+  const textPage = api.FPDFText_LoadPage(page);
+  if (!textPage) throw new Error('Could not load page text');
+  let box = 0;
+  try {
+    if (detail === 'textAndRects') {
+      box = api.malloc(32);
+      if (!box) throw new Error('Could not allocate character box');
+    }
+    const length = api.FPDFText_CountChars(textPage);
+    if (length < 0) throw new Error('Could not read page text');
+    for (let i = 0; i < length; i++) {
+      const objectHandle = api.FPDFText_GetTextObject(textPage, i);
+      const index = objectHandle ? indices.get(objectHandle) : -1;
+      if (index === undefined) throw new Error('Unrecognized text object');
+      const hasBox = box && api.FPDFText_GetCharBox(textPage, i, box, box + 16, box + 24, box + 8);
+      chars.push([index, api.FPDFText_GetUnicode(textPage, i), api.FPDFText_IsGenerated(textPage, i) === 1,
+        hasBox ? Array.from(new Float64Array(api.memory.buffer, box, 4)) : null]);
+    }
+  } finally {
+    if (box) api.free(box);
+    api.FPDFText_ClosePage(textPage);
+  }
+  return { roots, objects, chars };
+}
+
 /**
  *
  * @param {{pageIndex: number, docHandle: number}} params
  * @returns {{fullText: string, charRects: number[][], missingFonts: FontQueries}}
  */
-async function loadText(params) {
-  _resetMissingFonts();
+function loadText(params) {
+  return _withDocumentOperation(params, (lifetime) => _loadText(params, lifetime));
+}
+
+async function _loadText(params, lifetime) {
+  const { pageIndex, docHandle } = params;
+  await _ensurePageAvailable(docHandle, pageIndex, lifetime);
+  lifetime.assertOpen();
+  const fonts = {};
+  return _captureMissingFonts(fonts, () => _loadTextWithFonts(params, fonts));
+}
+
+// Telosnex fork: includeCharRects: false returns only fullText (loadTextOnly).
+function _loadTextWithFonts(params, fonts) {
   const { pageIndex, docHandle, includeCharRects = true } = params;
-  await _ensurePageAvailable(docHandle, pageIndex);
   const pageHandle = Pdfium.wasmExports.FPDF_LoadPage(docHandle, pageIndex);
   if (!pageHandle) throw new Error('Failed to load page for text extraction');
   let textPage = 0;
@@ -1951,13 +2753,103 @@ async function loadText(params) {
         charRects.push(Array.from(new Float64Array(Pdfium.memory.buffer, rectBuffer, 4)));
       }
     }
-    _updateMissingFonts(docHandle);
-    return { fullText, ...(includeCharRects ? { charRects } : {}), missingFonts: missingFonts[docHandle] };
+    return { fullText, ...(includeCharRects ? { charRects } : {}), missingFonts: fonts };
   } finally {
     if (rectBuffer) Pdfium.wasmExports.free(rectBuffer);
     if (textPage) Pdfium.wasmExports.FPDFText_ClosePage(textPage);
     Pdfium.wasmExports.FPDF_ClosePage(pageHandle);
   }
+}
+
+// Page objects belong to the loaded page. Keep only index paths between requests.
+function withImagePage(params, operation, unavailable) {
+  return _withDocumentOperation(params, async (lifetime) => {
+    const { docHandle, pageIndex } = params;
+    await _ensurePageAvailable(docHandle, pageIndex, lifetime);
+    lifetime.assertOpen();
+    const api = Pdfium.wasmExports;
+    const page = api.FPDF_LoadPage(docHandle, pageIndex);
+    if (!page) return unavailable;
+    let scratch = 0;
+    try {
+      scratch = api.malloc(32); // Largest output is an FS_QUADPOINTSF (8 floats).
+      if (!scratch) return unavailable;
+      return operation(api, page, scratch);
+    } finally {
+      if (scratch) api.free(scratch);
+      api.FPDF_ClosePage(page);
+    }
+  });
+}
+
+function listPageImages(params) {
+  return withImagePage(params, (api, page, scratch) => {
+    const images = [];
+    function visit(obj, path, matrices) {
+      if (!obj) return;
+      const type = api.FPDFPageObj_GetType(obj);
+      if (type === 5 && path.length < 32) { // FPDF_PAGEOBJ_FORM
+        if (!api.FPDFPageObj_GetMatrix(obj, scratch)) return;
+        const matrix = Array.from(new Float32Array(Pdfium.memory.buffer, scratch, 6));
+        const parents = [matrix, ...matrices];
+        const count = api.FPDFFormObj_CountObjects(obj);
+        for (let i = 0; i < count; i++) visit(api.FPDFFormObj_GetObject(obj, i), [...path, i], parents);
+      } else if (type === 3) { // FPDF_PAGEOBJ_IMAGE
+        if (!api.FPDFImageObj_GetImagePixelSize(obj, scratch, scratch + 4)) return;
+        const [width, height] = new Uint32Array(Pdfium.memory.buffer, scratch, 2);
+        if (!width || !height || !api.FPDFPageObj_GetRotatedBounds(obj, scratch)) return;
+        const quad = new Float32Array(Pdfium.memory.buffer, scratch, 8);
+        const xs = [], ys = [];
+        for (let i = 0; i < 8; i += 2) {
+          let x = quad[i], y = quad[i + 1];
+          for (const [a, b, c, d, e, f] of matrices) {
+            [x, y] = [a * x + c * y + e, b * x + d * y + f];
+          }
+          xs.push(x);
+          ys.push(y);
+        }
+        images.push({ path, width, height, bounds: [Math.min(...xs), Math.max(...ys), Math.max(...xs), Math.min(...ys)] });
+      }
+    }
+    const count = api.FPDFPage_CountObjects(page);
+    for (let i = 0; i < count; i++) visit(api.FPDFPage_GetObject(page, i), [i], []);
+    return { images };
+  }, { images: [] });
+}
+
+function decodePageImage(params) {
+  return withImagePage(params, (api, page, scratch) => {
+    const { path } = params;
+    let obj = api.FPDFPage_GetObject(page, path[0]);
+    for (const index of path.slice(1)) {
+      if (!obj || api.FPDFPageObj_GetType(obj) !== 5) return {};
+      obj = api.FPDFFormObj_GetObject(obj, index);
+    }
+    if (!obj || api.FPDFPageObj_GetType(obj) !== 3 || !api.FPDFImageObj_GetImagePixelSize(obj, scratch, scratch + 4)) return {};
+    const sizes = new Uint32Array(Pdfium.memory.buffer, scratch, 2);
+    if (sizes[0] !== params.width || sizes[1] !== params.height) return {};
+    const bitmap = api.FPDFImageObj_GetBitmap(obj);
+    if (!bitmap) return {};
+    try {
+      const format = api.FPDFBitmap_GetFormat(bitmap);
+      const bytesPerPixel = [0, 1, 3, 4, 4, 4][format];
+      const width = api.FPDFBitmap_GetWidth(bitmap), height = api.FPDFBitmap_GetHeight(bitmap);
+      const stride = api.FPDFBitmap_GetStride(bitmap);
+      const ptr = api.FPDFBitmap_GetBuffer(bitmap) >>> 0;
+      const rowBytes = width * bytesPerPixel;
+      const memory = new Uint8Array(Pdfium.memory.buffer);
+      if (!bytesPerPixel || !ptr || width <= 0 || height <= 0 || stride < rowBytes ||
+          ptr + (height - 1) * stride + rowBytes > memory.length) return {};
+      const pixels = new Uint8Array(height * rowBytes);
+      for (let y = 0; y < height; y++) {
+        const start = ptr + y * stride;
+        pixels.set(memory.subarray(start, start + rowBytes), y * rowBytes);
+      }
+      return { result: { width, height, format, pixels }, transfer: [pixels.buffer] };
+    } finally {
+      api.FPDFBitmap_Destroy(bitmap);
+    }
+  }, {});
 }
 
 /**
@@ -1969,8 +2861,13 @@ async function loadText(params) {
  * @param {{docHandle: number, pageIndex: number, enableAutoLinkDetection: boolean}} params
  * @returns {{links: Array<PdfUrlLink|PdfDestLink>}}
  */
-async function loadLinks(params) {
-  await _ensurePageAvailable(params.docHandle, params.pageIndex);
+function loadLinks(params) {
+  return _withDocumentOperation(params, (lifetime) => _loadLinks(params, lifetime));
+}
+
+async function _loadLinks(params, lifetime) {
+  await _ensurePageAvailable(params.docHandle, params.pageIndex, lifetime);
+  lifetime.assertOpen();
   const links = [..._loadAnnotLinks(params), ...(params.enableAutoLinkDetection ? _loadWebLinks(params) : [])];
   return {
     links: links,
@@ -2546,7 +3443,7 @@ class PdfFontMapper {
       if (bExact) new Int32Array(Pdfium.memory.buffer, bExact, 1)[0] = 1;
       return this._createMappedFontHandle(cachedFont);
     }
-    if (!fontNamesToIgnore[faceName] && !this.missingFonts[faceName]) {
+    if (!fontNamesToIgnore[faceName]) {
       this.missingFonts[faceName] = {
         face: faceName,
         weight: weight,
@@ -2671,14 +3568,35 @@ function clearAllFontData() {
  * @returns {{modified: boolean}}
  */
 function assemble(params) {
+  _getDocumentLifetime(params);
+  for (const imported of Object.values(params.importedPages ?? {})) _getDocumentLifetime(imported);
   const { docHandle, pageIndices, importedPages, rotations } = params;
 
   // If no page indices specified, no modifications needed
-  if (!pageIndices || pageIndices.length === 0) {
+  if (!pageIndices) {
     return { modified: false };
   }
 
   const originalLength = Pdfium.wasmExports.FPDF_GetPageCount(docHandle);
+
+  // Validate the complete request before deleting or moving any existing pages.
+  for (let i = 0; i < pageIndices.length; i++) {
+    const index = pageIndices[i];
+    if (!Number.isInteger(index) || index >= originalLength) {
+      throw new Error(`Invalid source page index ${index}`);
+    }
+    if (index < 0) {
+      const source = importedPages?.[index];
+      if (!source || !disposers[source.docHandle] || !Number.isInteger(source.pageNumber) ||
+          source.pageNumber < 0 || source.pageNumber >= Pdfium.wasmExports.FPDF_GetPageCount(source.docHandle)) {
+        throw new Error(`Invalid imported page for index ${index}`);
+      }
+    }
+  }
+  if (rotations && (rotations.length !== pageIndices.length ||
+      rotations.some(rotation => rotation != null && (!Number.isInteger(rotation) || rotation < 0 || rotation > 3)))) {
+    throw new Error('Invalid page rotations');
+  }
 
   // Check if there are any changes
   let hasChanges = pageIndices.length !== originalLength;
@@ -2714,8 +3632,12 @@ function assemble(params) {
       const rotation = rotations[i];
       if (rotation != null) {
         const page = Pdfium.wasmExports.FPDF_LoadPage(docHandle, i);
-        Pdfium.wasmExports.FPDFPage_SetRotation(page, rotation);
-        Pdfium.wasmExports.FPDF_ClosePage(page);
+        if (!page) throw new Error(`Cannot load page ${i} to apply assembly rotation`);
+        try {
+          Pdfium.wasmExports.FPDFPage_SetRotation(page, rotation);
+        } finally {
+          Pdfium.wasmExports.FPDF_ClosePage(page);
+        }
       }
     }
   }
@@ -2897,8 +3819,13 @@ function _movePages(docHandle, fromIndex, toIndex, count) {
   for (let i = 0; i < count; i++) {
     pageIndicesView[i] = fromIndex + i;
   }
-  Pdfium.wasmExports.FPDF_MovePages(docHandle, pageIndices, count, toIndex);
-  Pdfium.wasmExports.free(pageIndices);
+  try {
+    if (!Pdfium.wasmExports.FPDF_MovePages(docHandle, pageIndices, count, toIndex)) {
+      throw new Error('FPDF_MovePages failed during assembly');
+    }
+  } finally {
+    Pdfium.wasmExports.free(pageIndices);
+  }
 }
 
 /**
@@ -2926,8 +3853,13 @@ function _duplicatePages(docHandle, fromIndex, toIndex, count) {
   for (let i = 0; i < count; i++) {
     pageIndicesView[i] = fromIndex + i;
   }
-  Pdfium.wasmExports.FPDF_ImportPagesByIndex(docHandle, docHandle, pageIndices, count, toIndex);
-  Pdfium.wasmExports.free(pageIndices);
+  try {
+    if (!Pdfium.wasmExports.FPDF_ImportPagesByIndex(docHandle, docHandle, pageIndices, count, toIndex)) {
+      throw new Error('FPDF_ImportPagesByIndex failed during assembly');
+    }
+  } finally {
+    Pdfium.wasmExports.free(pageIndices);
+  }
 }
 
 /**
@@ -2941,8 +3873,13 @@ function _insertImportedPage(destDocHandle, srcDocHandle, srcPageIndex, destInde
   const pageIndices = Pdfium.wasmExports.malloc(4); // Int32 for one page
   const pageIndicesView = new Int32Array(Pdfium.memory.buffer, pageIndices, 1);
   pageIndicesView[0] = srcPageIndex;
-  Pdfium.wasmExports.FPDF_ImportPagesByIndex(destDocHandle, srcDocHandle, pageIndices, 1, destIndex);
-  Pdfium.wasmExports.free(pageIndices);
+  try {
+    if (!Pdfium.wasmExports.FPDF_ImportPagesByIndex(destDocHandle, srcDocHandle, pageIndices, 1, destIndex)) {
+      throw new Error('FPDF_ImportPagesByIndex failed during assembly');
+    }
+  } finally {
+    Pdfium.wasmExports.free(pageIndices);
+  }
 }
 
 /**
@@ -2951,6 +3888,7 @@ function _insertImportedPage(destDocHandle, srcDocHandle, srcPageIndex, destInde
  * @returns {{data: ArrayBuffer}}
  */
 function encodePdf(params) {
+  _getDocumentLifetime(params);
   const { docHandle, incremental = false, removeSecurity = false } = params;
 
   let buffer = new Uint8Array(1024 * 1024); // Start with 1MB buffer
@@ -3184,6 +4122,9 @@ function _setImageObjPixels(pageHandle, imageObj, pixels, pixelWidth, pixelHeigh
 const functions = {
   loadDocumentFromUrl,
   loadDocumentFromData,
+  registerDocumentData,
+  loadDocumentFromRegisteredData,
+  releaseDocumentData,
   createNewDocument,
   createDocumentFromJpegData,
   loadPagesProgressively,
@@ -3193,8 +4134,12 @@ const functions = {
   loadPage,
   closePage,
   renderPage,
+  cancelRender,
   loadText,
+  loadStructTree,
   loadLinks,
+  listPageImages,
+  decodePageImage,
   reloadFonts,
   addFontData,
   clearAllFontData,

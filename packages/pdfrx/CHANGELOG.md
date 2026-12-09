@@ -1,3 +1,43 @@
+# 3.6.0
+
+- Enable dark mode with `PdfViewerParams.darkMode`. Native and Web PDFium preserve embedded images by default and support a custom lightness curve for text and graphics. [#916](https://github.com/espresso3389/pdfrx/pull/916)
+- Translate screen reader page labels with `PdfrxLocalizations`. [#918](https://github.com/espresso3389/pdfrx/pull/918)
+- Keep the visible page steady during progressive layout and discard stale images when pages move or their contents change. [#914](https://github.com/espresso3389/pdfrx/pull/914)
+
+# 3.5.0
+
+- Explore tagged PDF pages on native and Web with `PdfPage.loadStructTree()`. The [usage guide](https://github.com/espresso3389/pdfrx/blob/master/doc/Tagged-PDF-Structure.md) and standalone structure explorer show how to read headings and highlight their text. [#911](https://github.com/espresso3389/pdfrx/pull/911)
+
+# 3.4.2
+
+- Require pdfrx_engine 0.10.4 so document assembly permissions are reported correctly. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 3.4.1
+
+- Honor PDF copy permissions in the viewer by requiring pdfrx_engine 0.10.3 or later. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 3.4.0
+
+- Keep animated navigation aligned with its destination when page dimensions become available during the animation. This applies to page, rectangle, and PDF link destinations with the built-in sizing delegates. [#896](https://github.com/espresso3389/pdfrx/pull/896)
+- Expose cooperative PDFium tasks and opt-in HTTP range validation through `pdfrx_engine` 0.10.2. Native progressive loading keeps its existing defaults. [#891](https://github.com/espresso3389/pdfrx/pull/891), [#892](https://github.com/espresso3389/pdfrx/pull/892)
+
+# 3.3.0
+
+- Expose cancellable page text extraction through `pdfrx_engine` 0.10.1. Dense in-page searches also yield to cancellation. [#903](https://github.com/espresso3389/pdfrx/pull/903), [#904](https://github.com/espresso3389/pdfrx/pull/904)
+- Reuse page layout for search highlights and color changes, and reuse covered partial renders during `goToPosition()`. Reduce repeated accessibility text loads and geometry calculations while scrolling. [#903](https://github.com/espresso3389/pdfrx/pull/903), [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Keep the current page when missing fonts trigger a reload. Interrupted navigation now completes without reporting the superseded destination. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Reduce repeated work when reading sparse byte ranges on Web and keep missing-font reports scoped to the document during metadata loading. [#903](https://github.com/espresso3389/pdfrx/pull/903)
+
+# 3.2.0
+
+- Extract embedded images with `PdfPage.loadImages()` on native PDFium and Web. Each placement includes page-space bounds and intrinsic dimensions. Decode individual images on demand with `loadImage()`. [#877](https://github.com/espresso3389/pdfrx/pull/877), [#887](https://github.com/espresso3389/pdfrx/pull/887)
+- Limit `PdfTextSearcher` results with `maxResults`, inspect whether the scan completed, and opt into a compact text index for repeated searches. [#853](https://github.com/espresso3389/pdfrx/pull/853), [#873](https://github.com/espresso3389/pdfrx/pull/873)
+- Improve touch selection, magnifier cancellation, pinch and pan bounds, and hit testing on text-heavy pages. [#848](https://github.com/espresso3389/pdfrx/pull/848), [#859](https://github.com/espresso3389/pdfrx/pull/859), [#864](https://github.com/espresso3389/pdfrx/pull/864), [#869](https://github.com/espresso3389/pdfrx/pull/869)
+- Keep page previews current after edits, retain valid images during progressive measurement, and reuse partial renders during small pans. `PdfPageView` discards obsolete renders and retries failed requests. [#850](https://github.com/espresso3389/pdfrx/pull/850), [#856](https://github.com/espresso3389/pdfrx/pull/856), [#866](https://github.com/espresso3389/pdfrx/pull/866)
+- Prioritize visible Web renders, cancel queued work, and reduce pixel-buffer copies. Web range reads share overlapping downloads and bound cached data; failed opens release their resources. [#866](https://github.com/espresso3389/pdfrx/pull/866), [#867](https://github.com/espresso3389/pdfrx/pull/867), [#870](https://github.com/espresso3389/pdfrx/pull/870), [#871](https://github.com/espresso3389/pdfrx/pull/871), [#874](https://github.com/espresso3389/pdfrx/pull/874)
+- Reuse Web input across password attempts, preserve page order and rotation across repeated saves, and report worker failures to pending callers. Resolve hashed Flutter assets and allow WASM heap growth up to the configured maximum. [#867](https://github.com/espresso3389/pdfrx/pull/867), [#881](https://github.com/espresso3389/pdfrx/pull/881), [#882](https://github.com/espresso3389/pdfrx/pull/882)
+- Update to `pdfrx_engine` 0.10.0 for `PdfDocument.saveTo()`, document-specific missing-font reports, and native HTTP disk-cache controls. Complete, fresh caches from earlier versions can still reopen offline. [#872](https://github.com/espresso3389/pdfrx/pull/872), [#879](https://github.com/espresso3389/pdfrx/pull/879), [#885](https://github.com/espresso3389/pdfrx/pull/885)
+
 # 3.1.0
 
 - Add `PdfViewerController.retryFailedRenderings()` to retry failed page images and measurements. An unchanged image request now stops after three failed attempts. Returning to a page after it leaves the cache extent starts a new request. [#835](https://github.com/espresso3389/pdfrx/pull/835)

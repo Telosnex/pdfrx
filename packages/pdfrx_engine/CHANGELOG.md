@@ -1,3 +1,38 @@
+# 0.10.6
+
+- Render PDFs in dark mode with `PdfPageRenderFlags.darkMode`, preserving raster images and adjusting text and vector colors with `PdfDarkModeToneCurve`. Use `invertColors` for full-page inversion. [#916](https://github.com/espresso3389/pdfrx/pull/916)
+
+# 0.10.5
+
+- Read the logical structure of a tagged PDF page with `PdfPage.loadStructTree()`. Headings expose text and page coordinates when available. Ambiguous Form references are reported explicitly. [#911](https://github.com/espresso3389/pdfrx/pull/911)
+
+# 0.10.4
+
+- Correct document assembly permission checks for PDFs using security handler revision 3 or later. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 0.10.3
+
+- Correct reversed print and copy permission checks for PDFs. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 0.10.2
+
+- Run native PDFium work in steps with the optional `PdfrxCooperativeTaskRunner` interface. Rendering can run between steps, and a document supplied to a task stays open until the task completes. [#891](https://github.com/espresso3389/pdfrx/pull/891)
+- Set `Pdfrx.pinHttpRangeRepresentation` to verify that partial native HTTP responses belong to the same version of a PDF. Enabling it refreshes unverified disk caches and uses a full download when a strong ETag is unavailable. The default continues to allow progressive downloads without an ETag. [#892](https://github.com/espresso3389/pdfrx/pull/892)
+
+# 0.10.1
+
+- Add `PdfPage.loadTextCancellable()`. Native PDFium can skip queued text extraction before it starts. Proxy pages forward cancellation, and existing backends can continue implementing `loadText()`. [#904](https://github.com/espresso3389/pdfrx/pull/904)
+- Keep native HTTP cache working copies independently writable when several documents open the same cached URI concurrently. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Complete a blocked native worker task with an error when no queued task can release its resources, so subsequent requests can run. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+
+# 0.10.0
+
+- Add `PdfPage.loadImages()` and `PdfRawImage` for on-demand embedded image extraction. Native PDFium reports individual placements inside nested forms and invalidates stale image handles after page edits. **Backend compatibility:** custom `PdfPage` implementations must implement `loadImages()`. [#877](https://github.com/espresso3389/pdfrx/pull/877), [#887](https://github.com/espresso3389/pdfrx/pull/887)
+- Add `PdfDocument.saveTo()` for sequential asynchronous writes with cancellation. Native PDFium bounds memory use and releases the PDFium lock before delivering bytes. Native encoding failures now throw `PdfException`. [#872](https://github.com/espresso3389/pdfrx/pull/872), [#875](https://github.com/espresso3389/pdfrx/pull/875)
+- Add `loadPageMetadata()` to measure unloaded pages without invalidating unchanged content, and `PdfPageSearchTextCache` for repeated searches without retaining character geometry. [#850](https://github.com/espresso3389/pdfrx/pull/850), [#873](https://github.com/espresso3389/pdfrx/pull/873)
+- Bound native HTTP range requests and inactive disk-cache usage, and apply timeouts to response bodies. Complete, fresh legacy entries remain available offline at their original cache location. [#850](https://github.com/espresso3389/pdfrx/pull/850), [#885](https://github.com/espresso3389/pdfrx/pull/885)
+- Share font data across native registrations, refresh changed font files, and report missing fonts for the document and page that requested them. Reduce cancellation overhead for native worker requests. [#850](https://github.com/espresso3389/pdfrx/pull/850), [#879](https://github.com/espresso3389/pdfrx/pull/879), [#880](https://github.com/espresso3389/pdfrx/pull/880)
+
 # 0.9.6
 
 - Share progressive page measurements across concurrent PDFium consumers, and reload native pages in chunks so other work can run between them. [#833](https://github.com/espresso3389/pdfrx/pull/833), [#841](https://github.com/espresso3389/pdfrx/pull/841)

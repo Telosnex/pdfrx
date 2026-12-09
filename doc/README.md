@@ -14,6 +14,7 @@ Welcome to the pdfrx documentation! These guides describe the current repository
 
 - [Text Search](Text-Search.md) - Implementing text search functionality
 - [Text Selection](Text-Selection.md) - Selection control, asynchronous extraction, and cached text
+- [Exploring tagged PDF structure](Tagged-PDF-Structure.md) - Inspect page tags, read headings in logical order, and locate their text
 
 ### Navigation & Display
 
@@ -42,6 +43,7 @@ Welcome to the pdfrx documentation! These guides describe the current repository
 
 ### PDF Editing
 
+- [Extracting Embedded Images](Extracting-Embedded-Images.md) - Read image bounds and export decoded pixels
 - [PDF Page Manipulation](PDF-Page-Manipulation.md) - Re-arrange, combine, and extract PDF pages
 - [Importing Images to PDF](Importing-Images-to-PDF.md) - Convert images to PDF and insert images into PDFs
 

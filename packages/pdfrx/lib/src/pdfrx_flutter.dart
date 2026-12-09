@@ -59,10 +59,15 @@ extension PdfPageExt on PdfPage {
 
   /// Render this page for display as a Flutter image.
   ///
+  /// With [darkMode] and [excludeImages] enabled, native and Web PDFium apply [darkModeToneCurve]
+  /// to text and paths. CoreGraphics inverts the entire page, including images, for either value of [excludeImages].
+  ///
   /// Rendering arguments have the same meaning as in [PdfPage.render].
   /// The returned image must be disposed by the caller. Returns null when the
   /// page cannot be rendered. Web may use a display-optimized representation.
   /// [pixelSizeThreshold] limits the size as in [PdfImageExt.createImage].
+  /// Cancellation is checked after rendering and after image conversion; an
+  /// image decoded after cancellation is disposed and null is returned.
   Future<Image?> renderForDisplay({
     int x = 0,
     int y = 0,
@@ -71,6 +76,9 @@ extension PdfPageExt on PdfPage {
     double? fullWidth,
     double? fullHeight,
     int? backgroundColor,
+    bool darkMode = false,
+    bool excludeImages = true,
+    PdfDarkModeToneCurve? darkModeToneCurve,
     PdfPageRotation? rotationOverride,
     PdfAnnotationRenderingMode annotationRenderingMode = PdfAnnotationRenderingMode.annotationAndForms,
     int flags = PdfPageRenderFlags.none,
@@ -78,7 +86,17 @@ extension PdfPageExt on PdfPage {
     PdfPageRenderPriority? priority,
     int? pixelSizeThreshold,
   }) async {
-    final rendered = await render(
+    // Resizing uses the raw codec path. Otherwise the worker can omit the unused BGRA output entirely.
+    final useWorkerBitmap = supportsWorkerBitmap(
+      this,
+      width: width,
+      height: height,
+      fullWidth: fullWidth,
+      fullHeight: fullHeight,
+      pixelSizeThreshold: pixelSizeThreshold,
+    );
+    if (darkMode) flags |= excludeImages ? PdfPageRenderFlags.darkMode : PdfPageRenderFlags.invertColors;
+    Future<PdfImage?> renderPage() => render(
       x: x,
       y: y,
       width: width,
@@ -88,19 +106,26 @@ extension PdfPageExt on PdfPage {
       backgroundColor: backgroundColor,
       rotationOverride: rotationOverride,
       annotationRenderingMode: annotationRenderingMode,
-      flags: flags | (supportsWorkerBitmap(this) ? _renderForDisplayFlag : 0),
+      flags: (flags & ~_renderForDisplayFlag) | (useWorkerBitmap ? _renderForDisplayFlag : 0),
       cancellationToken: cancellationToken,
       priority: priority,
     );
+    final rendered = await (darkModeToneCurve != null && (flags & PdfPageRenderFlags.darkMode) != 0
+        ? darkModeToneCurve.run(renderPage)
+        : renderPage());
     if (rendered == null) return null;
     try {
       if (cancellationToken?.isCanceled ?? false) return null;
-      if (pixelSizeThreshold == null ||
-          (rendered.width <= pixelSizeThreshold && rendered.height <= pixelSizeThreshold)) {
-        final image = createImageFromWorkerBitmap(rendered);
-        if (image != null) return await image;
+      final bitmapImage =
+          pixelSizeThreshold == null || (rendered.width <= pixelSizeThreshold && rendered.height <= pixelSizeThreshold)
+          ? createImageFromWorkerBitmap(rendered)
+          : null;
+      final image = await (bitmapImage ?? rendered.createImage(pixelSizeThreshold: pixelSizeThreshold));
+      if (cancellationToken?.isCanceled ?? false) {
+        image.dispose();
+        return null;
       }
-      return await rendered.createImage(pixelSizeThreshold: pixelSizeThreshold);
+      return image;
     } finally {
       rendered.dispose();
     }
