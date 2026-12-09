@@ -11,5 +11,5 @@ sources:
   # only once the oldest unmerged commit is a week old.
   - name: espresso3389/pdfrx
     branch: https://github.com/espresso3389/pdfrx
-    pin: acf9d86d0bf52221fa449c975a2b84ee7c042146
+    pin: b003f6c96c408250f57d5b6f69c790f1016b26f6
     lag_days: 7

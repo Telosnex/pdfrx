@@ -63,5 +63,10 @@
   },
   "wasm": {
     "sha256": "1bf2f58f73f8e721ff038b866d334c6b9d0ad7c1d1f3ffc5879b3776294461ee"
+  },
+  "xcframework": {
+    "release": "chromium/8193",
+    "url": "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8193/PDFium-chromium-8193-20261209-025824.xcframework.zip",
+    "sha256": "5cc988c08d8ad4ab67b2d813c9dea2c45f7f4e40a02d24c37efc1f12424ca938"
   }
 }
