@@ -32,7 +32,9 @@ void main() {
                 commands.add((command, params));
                 return Future<JSAny?>(() {
                   return switch (command) {
-                    'loadDocumentFromData' => {
+                    'registerDocumentData' => {'sourceId': 1}.jsify(),
+                    'releaseDocumentData' => <String, Object?>{}.jsify(),
+                    'loadDocumentFromRegisteredData' => {
                       'docHandle': 1,
                       'permissions': -1,
                       'securityHandlerRevision': -1,

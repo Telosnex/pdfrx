@@ -1211,10 +1211,13 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStruc
   @override
   Future<String?> loadTextOnly() async {
     if (document.isDisposed || !isLoaded) return null;
-    final result = await _sendCommand(
-      'loadText',
-      parameters: {'docHandle': document.document['docHandle'], 'pageIndex': pageNumber - 1, 'includeCharRects': false},
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'loadText',
+        parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1, 'includeCharRects': false},
+      ),
     );
+    if (result == null) return null;
     document.updateMissingFonts(result['missingFonts']);
     return result['fullText'] as String;
   }

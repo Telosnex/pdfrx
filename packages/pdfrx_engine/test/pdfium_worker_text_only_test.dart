@@ -16,7 +16,7 @@ void main() {
       assert.equal(calls.free, 0);
       assert.equal(calls.closeText, 1);
       assert.equal(calls.closePage, 1);
-      assert.equal(calls.updateFonts, 1);
+      assert.deepEqual({ ...result.missingFonts }, {});
     ''',
     'default mode retains rectangles and identical Unicode text': r'''
       const full = await loadText({ docHandle: 1, pageIndex: 0 });
@@ -113,11 +113,11 @@ vm.runInContext(${jsonEncode('$_setup${entry.value}\n})()')}, context)
 
 const _setup = r'''
 (async () => {
-  const calls = { box: 0, malloc: 0, free: 0, closeText: 0, closePage: 0, updateFonts: 0 };
+  const calls = { box: 0, malloc: 0, free: 0, closeText: 0, closePage: 0 };
   let codes = [65, 13, 10, 0x4e2d, 0x1f642, 0];
   _ensurePageAvailable = async () => {};
-  _resetMissingFonts = () => {};
-  _updateMissingFonts = () => { calls.updateFonts++; };
+  // No open document in this harness; run the operation with an open lifetime.
+  _withDocumentOperation = (_, operation) => operation({ assertOpen() {} });
   Pdfium.memory = new WebAssembly.Memory({ initial: 1 });
   Pdfium.wasmExports = {
     FPDF_LoadPage: () => 2,
