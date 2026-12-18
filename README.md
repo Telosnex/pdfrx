@@ -87,7 +87,7 @@ Add [pdfrx](https://pub.dev/packages/pdfrx) to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  pdfrx: ^3.6.0
+  pdfrx: ^3.7.1
 ```
 
 ### For Pure Dart Applications
@@ -96,7 +96,7 @@ Add [pdfrx_engine](https://pub.dev/packages/pdfrx_engine) to your `pubspec.yaml`
 
 ```yaml
 dependencies:
-  pdfrx_engine: ^0.10.6
+  pdfrx_engine: ^0.10.7
 ```
 
 ## Documentation
@@ -117,6 +117,8 @@ This is a monorepo managed with pub workspaces. Just do `dart pub get` on some d
 ### PDF Viewer
 
 The example viewer application is located in [packages/pdfrx/example/viewer/](packages/pdfrx/example/viewer/). It demonstrates the full capabilities of the [pdfrx](https://pub.dev/packages/pdfrx) Flutter plugin.
+
+![pdfrx viewer demo](doc/images/viewer-demo.gif)
 
 ```bash
 cd packages/pdfrx/example/viewer

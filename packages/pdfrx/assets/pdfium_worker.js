@@ -932,6 +932,13 @@ class PdfSparseRangeIndex {
   }
 }
 
+class PdfRangeFileSizeError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'PdfRangeFileSizeError';
+  }
+}
+
 class PdfRangeCache {
   /**
    * @param {string} url
@@ -1027,24 +1034,34 @@ class PdfRangeCache {
   async ensureFileSize() {
     this.throwIfCancelled();
     if (this.hasCompleteResponse || this.fileSize > 0) return this.fileSize;
-    const response = await this._wait(fetch(this.url, {
-      signal: this.abortController.signal,
-      method: 'HEAD',
-      headers: this.headers,
-      mode: 'cors',
-      credentials: this.fetchCredentials,
-      redirect: 'follow',
-    }));
+    let response;
+    try {
+      response = await this._wait(fetch(this.url, {
+        signal: this.abortController.signal,
+        method: 'HEAD',
+        headers: this.headers,
+        mode: 'cors',
+        credentials: this.fetchCredentials,
+        redirect: 'follow',
+      }));
+    } catch (error) {
+      this.throwIfCancelled();
+      if (error?.name === 'AbortError') throw error;
+      throw new PdfRangeFileSizeError(
+        `Failed to get PDF file size: ${error?.message || error}`,
+        { cause: error },
+      );
+    }
     this.throwIfCancelled();
     // A concurrent body may have established the size while HEAD was pending.
     // In particular, a complete response is authoritative even after handoff.
     if (this.hasCompleteResponse || this.fileSize > 0) return this.fileSize;
     if (!response.ok) {
-      throw new Error(`Failed to get PDF file size: ${response.status} ${response.statusText}`);
+      throw new PdfRangeFileSizeError(`Failed to get PDF file size: ${response.status} ${response.statusText}`);
     }
     const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
-    if (!contentLength) {
-      throw new Error('Failed to get PDF file size from Content-Length');
+    if (!(contentLength > 0)) {
+      throw new PdfRangeFileSizeError('Failed to get PDF file size from Content-Length');
     }
     this.fileSize = contentLength;
     return this.fileSize;
@@ -1296,16 +1313,21 @@ class PdfRangeCache {
     let end = range.end;
     let total = this.fileSize;
     const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange);
-    if (match) {
-      start = parseInt(match[1], 10);
-      end = parseInt(match[2], 10) + 1;
-      total = match[3] === '*' ? await this.ensureFileSize() : parseInt(match[3], 10);
-    } else {
-      if (contentRange) throw new Error('Invalid PDF Content-Range response');
-      // Some CORS servers do not expose Content-Range. Preserve the existing
-      // HEAD fallback, but still require the expected number of body bytes.
-      total = await this.ensureFileSize();
-      end = Math.min(end, total);
+    try {
+      if (match) {
+        start = parseInt(match[1], 10);
+        end = parseInt(match[2], 10) + 1;
+        total = match[3] === '*' ? await this.ensureFileSize() : parseInt(match[3], 10);
+      } else {
+        if (contentRange) throw new Error('Invalid PDF Content-Range response');
+        // Some CORS servers do not expose Content-Range. Preserve the existing
+        // HEAD fallback, but still require the expected number of body bytes.
+        total = await this.ensureFileSize();
+        end = Math.min(end, total);
+      }
+    } catch (error) {
+      response.body?.cancel?.()?.catch?.(() => {});
+      throw error;
     }
     this.throwIfCancelled();
     if (this.hasCompleteResponse) return false;
@@ -1363,7 +1385,16 @@ async function loadDocumentFromUrlWithRangeAccess(params) {
 
   const cache = new PdfRangeCache(params.url, params.headers, params.withCredentials, params.progressCallbackId);
   const initialRangeSize = 64 * 1024;
-  const rangeUsable = await cache.download(0, initialRangeSize);
+  let rangeUsable;
+  try {
+    rangeUsable = await cache.download(0, initialRangeSize);
+  } catch (error) {
+    if (error instanceof PdfRangeFileSizeError) {
+      cache.dispose();
+      return null;
+    }
+    throw error;
+  }
   if (!rangeUsable) {
     const data = cache.takeFullData();
     if (data !== null) {
@@ -2414,7 +2445,7 @@ function _renderPage(params) {
 }
 
 // Match PdfDarkModeToneCurve.transformRgb. The 511 samples come from the Dart caller.
-function applyToneCurve(page, samples) {
+function applyToneCurve(page, samples, preserveVectorArtwork) {
   const api = Pdfium.wasmExports;
   const scratch = api.malloc(16);
   if (!scratch) throw new Error('Failed to allocate color components');
@@ -2429,7 +2460,7 @@ function applyToneCurve(page, samples) {
       const type = api.FPDFPageObj_GetType(obj);
       if (type === 5) { // FPDF_PAGEOBJ_FORM
         for (let i = 0, n = api.FPDFFormObj_CountObjects(obj); i < n; i++) objects.push(api.FPDFFormObj_GetObject(obj, i));
-      } else if (type === 1 || type === 2) { // FPDF_PAGEOBJ_TEXT or FPDF_PAGEOBJ_PATH
+      } else if (type === 1 || (type === 2 && !preserveVectorArtwork)) { // FPDF_PAGEOBJ_TEXT or FPDF_PAGEOBJ_PATH
         recolor(obj, api.FPDFPageObj_GetFillColor, api.FPDFPageObj_SetFillColor);
         recolor(obj, api.FPDFPageObj_GetStrokeColor, api.FPDFPageObj_SetStrokeColor);
       }
@@ -2497,7 +2528,7 @@ function _renderPageWithFonts(params, fonts) {
 
     const pdfiumFlags =
       (flags & 0xffff) | (annotationRenderingMode !== PdfAnnotationRenderingMode_none ? FPDF_ANNOT : 0);
-    if (params.toneCurve) applyToneCurve(pageHandle, params.toneCurve);
+    if (params.toneCurve) applyToneCurve(pageHandle, params.toneCurve, params.preserveVectorArtwork);
     Pdfium.wasmExports.FPDF_RenderPageBitmap(bitmap, pageHandle, -x, -y, fullWidth, fullHeight, rotation, pdfiumFlags);
 
     if (formHandle && annotationRenderingMode == PdfAnnotationRenderingMode_annotationAndForms) {

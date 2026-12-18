@@ -50,6 +50,10 @@ jobs:
       - name: pdfium_dart tests
         working-directory: packages/pdfium_dart
         run: dart test -r expanded
+      # Upstream's iOS ARM64 ISA verifier tests use synthetic Mach-O files.
+      - name: pdfium_flutter tests
+        working-directory: packages/pdfium_flutter
+        run: flutter test -r expanded
       - name: pdfrx_engine tests
         working-directory: packages/pdfrx_engine
         run: |

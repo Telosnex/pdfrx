@@ -17,7 +17,7 @@ The plugin supports Android, iOS, Windows, macOS, Linux, and Web.
 
 A [demo site](https://espresso3389.github.io/pdfrx/) using Flutter Web
 
-![pdfrx](https://github.com/espresso3389/pdfrx/assets/1311400/b076ac0b-e2cb-48f0-8772-9891537ade7b)
+![pdfrx viewer demo](https://raw.githubusercontent.com/espresso3389/pdfrx/master/doc/images/viewer-demo.gif)
 
 ## Multi-platform support
 
@@ -67,7 +67,7 @@ Add this to your package's `pubspec.yaml` file and execute `flutter pub get`:
 
 ```yaml
 dependencies:
-  pdfrx: ^3.6.0
+  pdfrx: ^3.7.1
 ```
 
 **Note:** You only need to add `pdfrx` to your dependencies. The `pdfrx_engine` package is automatically included as a dependency of `pdfrx`.
