@@ -63,5 +63,10 @@
   },
   "wasm": {
     "sha256": "938641b874d6ef9aa4de79354f16900c9273fa656a0b80fcd967edba9f32a8a1"
+  },
+  "xcframework": {
+    "release": "chromium/8218",
+    "url": "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8218/PDFium-chromium-8218-20261222-024139.xcframework.zip",
+    "sha256": "4f61eb434fc8a028c518bd14d9516cf1bf732b3b8e925f71a579407e6244a376"
   }
 }
