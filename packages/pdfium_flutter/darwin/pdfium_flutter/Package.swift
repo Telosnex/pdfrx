@@ -23,8 +23,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "PDFium",
-            url: "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8206/PDFium-chromium-8206-20261210-155120.xcframework.zip",
-            checksum: "5364470d4be0ffa55dd9f7453046fba0f4e658d849ce4def49d9b94caa392213"
+            url: "https://github.com/Telosnex/pdfrx/releases/download/pdfium-xcframework-chromium-8218/PDFium-chromium-8218-20261222-024139.xcframework.zip",
+            checksum: "4f61eb434fc8a028c518bd14d9516cf1bf732b3b8e925f71a579407e6244a376"
         ),
     ]
 )
