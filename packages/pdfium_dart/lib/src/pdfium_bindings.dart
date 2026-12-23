@@ -97,6 +97,32 @@ late final _FPDF_SetSandBoxPolicyPtr = _lookup<
     ffi.NativeFunction<ffi.Void Function(FPDF_DWORD , FPDF_BOOL )>>('FPDF_SetSandBoxPolicy');
 late final _FPDF_SetSandBoxPolicy = _FPDF_SetSandBoxPolicyPtr.asFunction<void Function(int , int )>();
 
+/// Experimental API.
+/// Function: FPDF_SetEntropySource
+/// Set the callback that supplies entropy for PDFium's random number
+/// generator.
+/// Parameters:
+/// source -   Callback function to fill buffers with random bytes, or
+/// NULL to restore the default generator.
+/// Return value:
+/// None.
+/// Comments:
+/// When set, PDFium calls |source| to obtain random bytes. If |source|
+/// is NULL or returns false, PDFium falls back to its built-in
+/// pseudo-random number generator.
+/// Embedders may call this before FPDF_InitLibrary() or
+/// FPDF_InitLibraryWithConfig(). This does not affect V8's entropy
+/// source when V8 is enabled.
+void FPDF_SetEntropySource(FPDF_ENTROPY_SOURCE source,
+) {
+  return _FPDF_SetEntropySource(source,
+);
+}
+
+late final _FPDF_SetEntropySourcePtr = _lookup<
+    ffi.NativeFunction<ffi.Void Function(FPDF_ENTROPY_SOURCE )>>('FPDF_SetEntropySource');
+late final _FPDF_SetEntropySource = _FPDF_SetEntropySourcePtr.asFunction<void Function(FPDF_ENTROPY_SOURCE )>();
+
 /// Function: FPDF_LoadDocument
 /// Open and load a PDF document.
 /// Parameters:
@@ -11617,6 +11643,19 @@ typedef FPDF_RESULT = ffi.Int;
 typedef DartFPDF_RESULT = int;
 typedef FPDF_DWORD = ffi.UnsignedLong;
 typedef DartFPDF_DWORD = int;
+
+/// Experimental API.
+/// Callback function type that supplies entropy to PDFium's random number
+/// generator. Implementations fill |length| bytes starting at |buffer| with
+/// random data.
+/// Parameters:
+/// buffer -   Pointer to the output buffer to fill.
+/// length -   Number of bytes to write to |buffer|.
+/// Return value:
+/// True on success, false on failure.
+typedef FPDF_ENTROPY_SOURCE = ffi.Pointer<ffi.NativeFunction<FPDF_ENTROPY_SOURCEFunction>>;
+typedef FPDF_ENTROPY_SOURCEFunction = FPDF_BOOL Function(ffi.Pointer<ffi.Uint8> buffer, ffi.Size length);
+typedef DartFPDF_ENTROPY_SOURCEFunction = DartFPDF_BOOL Function(ffi.Pointer<ffi.Uint8> buffer, int length);
 typedef FS_FLOAT = ffi.Float;
 typedef DartFS_FLOAT = double;
 /// Duplex types
