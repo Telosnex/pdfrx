@@ -6,7 +6,7 @@ on:
     # before it is on master.
     branches: [master, 'ci/**']
   schedule:
-    - cron: '23 6 * * *'
+    - cron: '29 6 * * *'
   workflow_dispatch:
 
 permissions:
