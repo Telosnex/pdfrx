@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'pdf_page.dart';
 
 /// Enum representing the type of PDF page status change.
@@ -28,9 +30,11 @@ abstract class PdfPageStatusChange {
   /// Return [PdfPageStatusModified].
   ///
   /// Set [isContentChanged] to false only when measuring existing page metadata
-  /// without changing the page's rendered content.
-  static PdfPageStatusChange modified({required PdfPage page, bool isContentChanged = true}) =>
-      PdfPageStatusModified(page: page, isContentChanged: isContentChanged);
+  /// without changing the page's rendered content. Set [isTextChanged] to false
+  /// for in-place visual edits (such as annotation edits) that do not alter the
+  /// underlying page text stream.
+  static PdfPageStatusChange modified({required PdfPage page, bool isContentChanged = true, bool? isTextChanged}) =>
+      PdfPageStatusModified(page: page, isContentChanged: isContentChanged, isTextChanged: isTextChanged);
 }
 
 /// Event that is triggered when a PDF page is moved inside the same document.
@@ -60,7 +64,8 @@ class PdfPageStatusMoved extends PdfPageStatusChange {
 
 /// Event that is triggered when a PDF page is modified or newly added.
 class PdfPageStatusModified extends PdfPageStatusChange {
-  const PdfPageStatusModified({required this.page, this.isContentChanged = true});
+  const PdfPageStatusModified({required this.page, this.isContentChanged = true, bool? isTextChanged})
+    : isTextChanged = isTextChanged ?? isContentChanged;
 
   @override
   final PdfPage page;
@@ -72,18 +77,85 @@ class PdfPageStatusModified extends PdfPageStatusChange {
   /// Rendered images may be reused only if their geometry also remains valid.
   final bool isContentChanged;
 
+  /// Whether the underlying page text stream may have changed.
+  ///
+  /// Defaults to [isContentChanged]. Set to `false` for annotation-only edits
+  /// so viewers can preserve cached page text and active text selections.
+  final bool isTextChanged;
+
   @override
   PdfPageStatusChangeType get type => PdfPageStatusChangeType.modified;
 
   @override
-  int get hashCode => isContentChanged.hashCode;
+  int get hashCode => Object.hash(isContentChanged, isTextChanged);
 
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
-    return other is PdfPageStatusModified && other.isContentChanged == isContentChanged;
+    return other is PdfPageStatusModified &&
+        other.isContentChanged == isContentChanged &&
+        other.isTextChanged == isTextChanged;
   }
 
   @override
-  String toString() => 'PdfPageStatusModified(isContentChanged: $isContentChanged)';
+  String toString() => 'PdfPageStatusModified(isContentChanged: $isContentChanged, isTextChanged: $isTextChanged)';
+}
+
+/// Helper used by `PdfDocumentUpdateBatcher` implementations to defer and merge
+/// [PdfPageStatusChange] maps across nested `batchUpdates` scopes.
+class PdfPageStatusChangeBatcher {
+  int _depth = 0;
+  bool _hasPendingEvent = false;
+  final Map<int, PdfPageStatusChange> _pending = {};
+
+  /// Whether a `batchUpdates` scope is currently active.
+  bool get isBatching => _depth > 0;
+
+  /// Runs [action] inside a batch scope and invokes [emit] once with the merged
+  /// page changes when the outermost scope exits (including on error, if any
+  /// changes were recorded).
+  Future<T> run<T>(FutureOr<T> Function() action, void Function(Map<int, PdfPageStatusChange> changes) emit) async {
+    _depth++;
+    try {
+      return await action();
+    } finally {
+      _depth--;
+      if (_depth == 0 && _hasPendingEvent) {
+        final flushed = Map<int, PdfPageStatusChange>.unmodifiable(_pending);
+        _pending.clear();
+        _hasPendingEvent = false;
+        emit(flushed);
+      }
+    }
+  }
+
+  /// Emits [changes] immediately via [emit], or buffers and merges them if a
+  /// batch scope is currently active.
+  void emitOrBuffer(Map<int, PdfPageStatusChange> changes, void Function(Map<int, PdfPageStatusChange> changes) emit) {
+    if (_depth == 0) {
+      emit(changes);
+      return;
+    }
+    _hasPendingEvent = true;
+    for (final entry in changes.entries) {
+      final pageNumber = entry.key;
+      final incoming = entry.value;
+      final existing = _pending[pageNumber];
+      _pending[pageNumber] = existing == null ? incoming : _merge(existing, incoming);
+    }
+  }
+
+  static PdfPageStatusChange _merge(PdfPageStatusChange existing, PdfPageStatusChange incoming) {
+    if (existing is PdfPageStatusModified && incoming is PdfPageStatusModified) {
+      return PdfPageStatusModified(
+        page: incoming.page,
+        isContentChanged: existing.isContentChanged || incoming.isContentChanged,
+        isTextChanged: existing.isTextChanged || incoming.isTextChanged,
+      );
+    }
+    if (existing is PdfPageStatusMoved && incoming is PdfPageStatusMoved) {
+      return PdfPageStatusMoved(page: incoming.page, oldPageNumber: existing.oldPageNumber);
+    }
+    return PdfPageStatusModified(page: incoming.page, isContentChanged: true, isTextChanged: true);
+  }
 }

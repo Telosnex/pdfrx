@@ -17,6 +17,7 @@ import 'package:synchronized/extension.dart';
 
 import '../font_environment.dart';
 import '../pdf_annotation.dart';
+import '../pdf_annotation_editor.dart';
 import '../pdf_dark_mode_tone_curve.dart';
 import '../pdf_datetime.dart';
 import '../pdf_dest.dart';
@@ -25,6 +26,8 @@ import '../pdf_document_event.dart';
 import '../pdf_document_save.dart';
 import '../pdf_exception.dart';
 import '../pdf_font_query.dart';
+import '../pdf_form_editor.dart';
+import '../pdf_form_field.dart';
 import '../pdf_hebrew_text_normalizer.dart';
 import '../pdf_image.dart';
 import '../pdf_link.dart';
@@ -34,6 +37,7 @@ import '../pdf_page_image_object.dart';
 import '../pdf_page_proxies.dart';
 import '../pdf_page_status_change.dart';
 import '../pdf_permissions.dart';
+import '../pdf_point.dart';
 import '../pdf_rect.dart';
 import '../pdf_structure.dart';
 import '../pdf_text.dart';
@@ -47,9 +51,11 @@ import 'pdf_font_source.dart';
 import 'pdfium.dart';
 import 'pdfium_file_access.dart';
 import 'pdfium_file_write.dart';
+import 'pdfium_forms.dart';
 import 'worker.dart';
 import 'resource_lifetime.dart';
 
+part 'pdfium_annotations.dart';
 part 'pdfium_structure.dart';
 
 String? _fontCachePath;
@@ -399,6 +405,17 @@ class _PdfFontMapper {
   void clear() {
     _cachedFonts.clear();
     _aliases.clear();
+  }
+
+  /// Returns the raw font bytes for [face] if registered via [addFontData], [addFontFile], or [addFontFiles].
+  Uint8List? getFontDataForFace(String face) {
+    final cachedFont = _cachedFonts[face] ?? _cachedFonts[_aliases[face]];
+    if (cachedFont == null) return null;
+    try {
+      return cachedFont.source.fullData;
+    } catch (_) {
+      return null;
+    }
   }
 
   static final _fontNamesToIgnore = {'Symbol', 'ZapfDingbats'};
@@ -998,12 +1015,15 @@ extension _FpdfUtf8StringExt on String {
 typedef _PageMeasurement = ({int pageIndex, double width, double height, int rotation, double bbLeft, double bbBottom});
 typedef _PageMeasurements = ({List<_PageMeasurement> pages, int totalPageCount});
 
-class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, PdfDocumentStreamingSaver {
+class _PdfDocumentPdfium extends PdfDocument
+    implements PdfPageMetadataLoader, PdfDocumentStreamingSaver, PdfDocumentUpdateBatcher, PdfDocumentFormInfo {
   final pdfium_bindings.FPDF_DOCUMENT document;
   final void Function()? disposeCallback;
   final int securityHandlerRevision;
   final pdfium_bindings.FPDF_FORMHANDLE formHandle;
   final Pointer<pdfium_bindings.FPDF_FORMFILLINFO> formInfo;
+  @override
+  final PdfFormType formType;
   bool get isDisposed => _lifetime.isClosing;
   bool _documentLoadCompleteNotified = false;
   // Opening a document can produce both a load-complete event and a missing-font event before callers can subscribe.
@@ -1019,6 +1039,8 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
   @override
   Stream<PdfDocumentEvent> get events => subject.stream;
 
+  static final _openDocuments = <_PdfDocumentPdfium>{};
+
   _PdfDocumentPdfium._(
     this.document, {
     required super.sourceName,
@@ -1026,8 +1048,11 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
     required this.permissions,
     required this.formHandle,
     required this.formInfo,
+    required this.formType,
     this.disposeCallback,
-  });
+  }) {
+    _openDocuments.add(this);
+  }
 
   static Future<PdfDocument> fromPdfDocument(
     pdfium_bindings.FPDF_DOCUMENT doc, {
@@ -1054,12 +1079,15 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
 
             formInfo = calloc<pdfium_bindings.FPDF_FORMFILLINFO>();
             formInfo.ref.version = 1;
+            pdfiumAttachFormFillCallbacks(formInfo);
             formHandle = pdfium.FPDFDOC_InitFormFillEnvironment(doc, formInfo);
+            final formType = pdfFormTypeFromPdfium(pdfium.FPDF_GetFormType(doc));
             return (
               permissions: permissions,
               securityHandlerRevision: securityHandlerRevision,
               formHandle: formHandle.address,
               formInfo: formInfo.address,
+              formType: formType,
             );
           } catch (e) {
             try {
@@ -1085,6 +1113,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
             : null,
         formHandle: pdfium_bindings.FPDF_FORMHANDLE.fromAddress(result.formHandle),
         formInfo: Pointer<pdfium_bindings.FPDF_FORMFILLINFO>.fromAddress(result.formInfo),
+        formType: result.formType,
         disposeCallback: disposeCallback,
       );
 
@@ -1485,8 +1514,12 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
   var _pageListRevision = 0;
   var _nativePageCount = 0;
   var _hasPageEdits = false;
+  var _hasAnnotationEdits = false;
   // A native page number can start referring to different content as soon as assembly begins.
   var _assemblyRevision = 0;
+
+  @override
+  bool get hasUnsavedChanges => _hasPageEdits || _hasAnnotationEdits;
 
   /// Measures logical slots against their original PDFium document and page number.
   Future<void> _measureEditedPages(List<int> requested) async {
@@ -1676,6 +1709,17 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
     _publishPages(List.unmodifiable(pages), changes);
   }
 
+  final _statusChangeBatcher = PdfPageStatusChangeBatcher();
+
+  void _emitPageStatusChanged(Map<int, PdfPageStatusChange> changes) {
+    if (!isDisposed) {
+      subject.add(PdfDocumentPageStatusChangedEvent(this, changes: changes));
+    }
+  }
+
+  @override
+  Future<T> batchUpdates<T>(FutureOr<T> Function() action) => _statusChangeBatcher.run(action, _emitPageStatusChanged);
+
   /// Publishes an unmodifiable page snapshot and its changes.
   void _publishPages(List<PdfPage> pages, Map<int, PdfPageStatusChange> changes) {
     final pageCountChanged = _pages.length != pages.length;
@@ -1686,7 +1730,51 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
     if (pageCountChanged) _progressiveNativePageCount = null;
     if (!isDisposed && (changes.isNotEmpty || pageCountChanged)) {
       _documentLoadCompleteNotified = false;
-      subject.add(PdfDocumentPageStatusChangedEvent(this, changes: changes));
+      _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
+    }
+  }
+
+  /// Notifies listeners that [page]'s rendered content has changed in place (for example, annotation edits).
+  void _notifyPageContentChanged(_PdfPagePdfium page) {
+    _hasAnnotationEdits = true;
+    for (final doc in _openDocuments.toList()) {
+      doc._notifyOwnPageContentChanged(page);
+    }
+  }
+
+  void _notifyPagesContentChanged(Set<int> affectedPageIndices) {
+    if (affectedPageIndices.isEmpty) return;
+    _hasAnnotationEdits = true;
+    for (final doc in _openDocuments.toList()) {
+      doc._notifyOwnPagesContentChanged(this, affectedPageIndices);
+    }
+  }
+
+  void _notifyOwnPagesContentChanged(_PdfDocumentPdfium sourceDoc, Set<int> affectedPageIndices) {
+    if (isDisposed) return;
+    final changes = <int, PdfPageStatusChange>{};
+    for (var i = 0; i < _pages.length; i++) {
+      final raw = _pages[i].unwrap<_PdfPagePdfium>();
+      if (raw != null && identical(raw.document, sourceDoc) && affectedPageIndices.contains(raw.pageNumber - 1)) {
+        changes[i + 1] = PdfPageStatusChange.modified(page: _pages[i], isContentChanged: true, isTextChanged: false);
+      }
+    }
+    if (changes.isNotEmpty) {
+      _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
+    }
+  }
+
+  void _notifyOwnPageContentChanged(_PdfPagePdfium page) {
+    if (isDisposed) return;
+    final changes = <int, PdfPageStatusChange>{};
+    for (var i = 0; i < _pages.length; i++) {
+      if (identical(_pages[i].unwrap<_PdfPagePdfium>(), page)) {
+        changes[i + 1] = PdfPageStatusChange.modified(page: _pages[i], isContentChanged: true, isTextChanged: false);
+      }
+    }
+    if (changes.isNotEmpty) {
+      _hasAnnotationEdits = true;
+      _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
     }
   }
 
@@ -1736,6 +1824,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
 
   @override
   Future<void> dispose() {
+    _openDocuments.remove(this);
     if (!isDisposed) subject.close();
     _progressiveMeasurements.clear();
     return _lifetime.close(() async {
@@ -1754,6 +1843,7 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
         pdfium.FPDFDOC_ExitFormFillEnvironment(pdfium_bindings.FPDF_FORMHANDLE.fromAddress(params.formHandle));
       }
     } finally {
+      _closeFreeTextFonts(params.document);
       calloc.free(Pointer<pdfium_bindings.FPDF_FORMFILLINFO>.fromAddress(params.formInfo));
       pdfium.FPDF_CloseDocument(pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document));
     }
@@ -1770,10 +1860,14 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
   static List<PdfOutlineNode> _getOutlineNodeSiblings(
     pdfium_bindings.FPDF_BOOKMARK bookmark,
     pdfium_bindings.FPDF_DOCUMENT document,
-    Arena arena,
-  ) {
+    Arena arena, [
+    Set<int>? visited,
+  ]) {
+    visited ??= <int>{};
     final siblings = <PdfOutlineNode>[];
-    while (bookmark != nullptr) {
+    // PDFium leaves circular bookmark references to the caller, so stop at an entry that was already visited;
+    // otherwise a damaged or malicious outline would loop forever on the shared background worker.
+    while (bookmark != nullptr && visited.add(bookmark.address)) {
       final titleBufSize = pdfium.FPDFBookmark_GetTitle(bookmark, nullptr, 0);
       final titleBuf = arena.allocate<Void>(titleBufSize);
       pdfium.FPDFBookmark_GetTitle(bookmark, titleBuf, titleBufSize);
@@ -1781,7 +1875,12 @@ class _PdfDocumentPdfium extends PdfDocument implements PdfPageMetadataLoader, P
         PdfOutlineNode(
           title: titleBuf.cast<Utf16>().toDartString(),
           dest: _pdfDestFromDest(pdfium.FPDFBookmark_GetDest(document, bookmark), document, arena),
-          children: _getOutlineNodeSiblings(pdfium.FPDFBookmark_GetFirstChild(document, bookmark), document, arena),
+          children: _getOutlineNodeSiblings(
+            pdfium.FPDFBookmark_GetFirstChild(document, bookmark),
+            document,
+            arena,
+            visited,
+          ),
         ),
       );
       bookmark = pdfium.FPDFBookmark_GetNextSibling(document, bookmark);
@@ -2058,7 +2157,12 @@ class _DocumentPageArranger with ShuffleItemsInPlaceMixin {
 
 class _PdfPagePdfium extends PdfPage
     with PdfPageLinkCache
-    implements PdfPageSearchTextSource, PdfPageCancelableTextSource, PdfPageStructTreeSource {
+    implements
+        PdfPageSearchTextSource,
+        PdfPageCancelableTextSource,
+        PdfPageStructTreeSource,
+        PdfPageAnnotationEditor,
+        PdfPageFormEditor {
   @override
   final _PdfDocumentPdfium document;
   @override
@@ -2314,7 +2418,9 @@ class _PdfPagePdfium extends PdfPage
         _PdfPageImageObjectPdfium._(
           page: this,
           path: info.path,
-          bounds: PdfRect(info.left, info.top, info.right, info.bottom),
+          bounds: PdfRect(info.unclippedLeft, info.unclippedTop, info.unclippedRight, info.unclippedBottom),
+          clippedBounds: info.clippedEmpty ? null : PdfRect(info.left, info.top, info.right, info.bottom),
+          transform: info.transform,
           width: info.width,
           height: info.height,
         ),
@@ -2324,21 +2430,85 @@ class _PdfPagePdfium extends PdfPage
   /// Maximum nesting of form XObjects visited by [loadImages]; deeper content is ignored.
   static const _maxImageFormDepth = 32;
 
+  static const _infiniteBounds = (
+    left: -double.infinity,
+    bottom: -double.infinity,
+    right: double.infinity,
+    top: double.infinity,
+  );
+
+  static _BoundsRect _intersectBounds(_BoundsRect a, _BoundsRect b) => (
+    left: max(a.left, b.left),
+    bottom: max(a.bottom, b.bottom),
+    right: min(a.right, b.right),
+    top: min(a.top, b.top),
+  );
+
+  /// Intersects [clip] with every path in [obj]'s PDFium clip path, transformed through [formMatrices].
+  static _BoundsRect _applyClipPath(
+    _ImageObjectWalker walker,
+    pdfium_bindings.FPDF_PAGEOBJECT obj,
+    List<List<double>> formMatrices,
+    _BoundsRect clip,
+  ) {
+    final clipPath = pdfium.FPDFPageObj_GetClipPath(obj);
+    if (clipPath == nullptr) return clip;
+    final pathCount = pdfium.FPDFClipPath_CountPaths(clipPath);
+    if (pathCount <= 0) return clip;
+    final px = walker.pointX;
+    final py = walker.pointY;
+    var result = clip;
+    for (var i = 0; i < pathCount; i++) {
+      final segCount = pdfium.FPDFClipPath_CountPathSegments(clipPath, i);
+      if (segCount <= 0) continue;
+      var left = double.infinity, bottom = double.infinity, right = -double.infinity, top = -double.infinity;
+      var hasPoint = false;
+      for (var j = 0; j < segCount; j++) {
+        final seg = pdfium.FPDFClipPath_GetPathSegment(clipPath, i, j);
+        if (seg == nullptr || pdfium.FPDFPathSegment_GetPoint(seg, px, py) == 0) continue;
+        var x = px.value.toDouble(), y = py.value.toDouble();
+        for (final m in formMatrices) {
+          (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        }
+        left = min(left, x);
+        right = max(right, x);
+        bottom = min(bottom, y);
+        top = max(top, y);
+        hasPoint = true;
+      }
+      if (hasPoint) {
+        result = _intersectBounds(result, (left: left, bottom: bottom, right: right, top: top));
+      }
+    }
+    return result;
+  }
+
   /// Collects the image objects of a page, including the ones inside form XObjects, on the worker isolate.
   static List<_ImageObjectInfo> _collectImageObjects(Arena arena, _ImageObjectsParams params) {
     final doc = pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.docHandle);
     final page = pdfium.FPDF_LoadPage(doc, params.pageNumber - 1);
     if (page == nullptr) return const [];
     try {
+      final pageRect = arena<pdfium_bindings.FS_RECTF>();
+      final initialClip = pdfium.FPDF_GetPageBoundingBox(page, pageRect) != 0
+          ? (
+              left: pageRect.ref.left.toDouble(),
+              bottom: pageRect.ref.bottom.toDouble(),
+              right: pageRect.ref.right.toDouble(),
+              top: pageRect.ref.top.toDouble(),
+            )
+          : _infiniteBounds;
       final walker = (
         quad: arena<pdfium_bindings.FS_QUADPOINTSF>(),
         sizes: arena<UnsignedInt>(2),
         matrix: arena<pdfium_bindings.FS_MATRIX>(),
+        pointX: arena<Float>(),
+        pointY: arena<Float>(),
         infos: <_ImageObjectInfo>[],
       );
       final count = pdfium.FPDFPage_CountObjects(page);
       for (var i = 0; i < count; i++) {
-        _collectImageObject(walker, pdfium.FPDFPage_GetObject(page, i), [i], const [], params);
+        _collectImageObject(walker, pdfium.FPDFPage_GetObject(page, i), [i], const [], initialClip, params);
       }
       return walker.infos;
     } finally {
@@ -2352,6 +2522,7 @@ class _PdfPagePdfium extends PdfPage
     pdfium_bindings.FPDF_PAGEOBJECT obj,
     List<int> path,
     List<List<double>> formMatrices,
+    _BoundsRect clip,
     _ImageObjectsParams params,
   ) {
     if (obj == nullptr) return;
@@ -2378,12 +2549,39 @@ class _PdfPagePdfium extends PdfPage
           bottom = min(bottom, y);
           top = max(top, y);
         }
+        List<double>? transform;
+        final m = walker.matrix;
+        if (pdfium.FPDFPageObj_GetMatrix(obj, m) != 0) {
+          var a = m.ref.a.toDouble(), b = m.ref.b.toDouble();
+          var c = m.ref.c.toDouble(), d = m.ref.d.toDouble();
+          var e = m.ref.e.toDouble(), f = m.ref.f.toDouble();
+          for (final fm in formMatrices) {
+            (a, b, c, d, e, f) = (
+              fm[0] * a + fm[2] * b,
+              fm[1] * a + fm[3] * b,
+              fm[0] * c + fm[2] * d,
+              fm[1] * c + fm[3] * d,
+              fm[0] * e + fm[2] * f + fm[4],
+              fm[1] * e + fm[3] * f + fm[5],
+            );
+          }
+          transform = [a, b, c, d, e - params.bbLeft, f - params.bbBottom];
+        }
+        final effectiveClip = _applyClipPath(walker, obj, formMatrices, clip);
+        final clipped = _intersectBounds((left: left, bottom: bottom, right: right, top: top), effectiveClip);
+        final clippedEmpty = clipped.left >= clipped.right || clipped.bottom >= clipped.top;
         walker.infos.add((
           path: path,
-          left: left - params.bbLeft,
-          top: top - params.bbBottom,
-          right: right - params.bbLeft,
-          bottom: bottom - params.bbBottom,
+          clippedEmpty: clippedEmpty,
+          left: clippedEmpty ? 0 : clipped.left - params.bbLeft,
+          top: clippedEmpty ? 0 : clipped.top - params.bbBottom,
+          right: clippedEmpty ? 0 : clipped.right - params.bbLeft,
+          bottom: clippedEmpty ? 0 : clipped.bottom - params.bbBottom,
+          unclippedLeft: left - params.bbLeft,
+          unclippedTop: top - params.bbBottom,
+          unclippedRight: right - params.bbLeft,
+          unclippedBottom: bottom - params.bbBottom,
+          transform: transform,
           width: sizes[0],
           height: sizes[1],
         ));
@@ -2392,6 +2590,7 @@ class _PdfPagePdfium extends PdfPage
         final m = walker.matrix;
         if (pdfium.FPDFPageObj_GetMatrix(obj, m) == 0) return;
         final matrix = [m.ref.a, m.ref.b, m.ref.c, m.ref.d, m.ref.e, m.ref.f];
+        final formClip = _applyClipPath(walker, obj, formMatrices, clip);
         final count = pdfium.FPDFFormObj_CountObjects(obj);
         for (var i = 0; i < count; i++) {
           _collectImageObject(
@@ -2399,6 +2598,7 @@ class _PdfPagePdfium extends PdfPage
             pdfium.FPDFFormObj_GetObject(obj, i),
             [...path, i],
             [matrix, ...formMatrices],
+            formClip,
             params,
           );
         }
@@ -2660,6 +2860,202 @@ class _PdfPagePdfium extends PdfPage
     }
   }
 
+  @override
+  Future<List<PdfAnnotation>> loadAnnotations() async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    final result = await document._computeWithArena(_loadPageAnnotations, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+    ));
+    if (!_canReadPageObjects) throw StateError('Page is no longer available.');
+    return result;
+  }
+
+  @override
+  Future<PdfAnnotation> addAnnotation(PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    _validateEditableAnnotation(annotation, isAdd: true);
+    final result = await document._computeWithArena(_addPageAnnotation, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+      annotation: annotation,
+    ));
+    document._notifyPageContentChanged(this);
+    return result;
+  }
+
+  @override
+  Future<PdfAnnotation> updateAnnotation(int index, PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) throw RangeError.value(index, 'index', 'Must be non-negative.');
+    _validateEditableAnnotation(annotation, isAdd: false);
+    final outcome = await document._computeWithArena(_updatePageAnnotation, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+      index: index,
+      annotation: annotation,
+    ));
+    switch (outcome.errorKind) {
+      case _AnnotUpdateErrorKind.none:
+        document._notifyPageContentChanged(this);
+        return outcome.annotation!;
+      case _AnnotUpdateErrorKind.outOfRange:
+        throw RangeError.range(index, 0, outcome.count - 1, 'index');
+      case _AnnotUpdateErrorKind.subtypeMismatch:
+      case _AnnotUpdateErrorKind.quadShrink:
+        throw ArgumentError(outcome.message);
+      case _AnnotUpdateErrorKind.unsupported:
+        throw UnsupportedError(outcome.message ?? 'Unsupported annotation update.');
+      case _AnnotUpdateErrorKind.loadFailed:
+        throw PdfException(outcome.message ?? 'Failed to update annotation.');
+    }
+  }
+
+  @override
+  Future<PdfAnnotation> replaceAnnotation(int index, PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) throw RangeError.value(index, 'index', 'Must be non-negative.');
+    _validateEditableAnnotation(annotation, isAdd: true);
+    final outcome = await document._computeWithArena(_replacePageAnnotation, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+      index: index,
+      annotation: annotation,
+    ));
+    switch (outcome.errorKind) {
+      case _AnnotUpdateErrorKind.none:
+        document._notifyPageContentChanged(this);
+        return outcome.annotation!;
+      case _AnnotUpdateErrorKind.outOfRange:
+        throw RangeError.range(index, 0, outcome.count - 1, 'index');
+      case _AnnotUpdateErrorKind.subtypeMismatch:
+      case _AnnotUpdateErrorKind.quadShrink:
+        throw ArgumentError(outcome.message);
+      case _AnnotUpdateErrorKind.unsupported:
+        throw UnsupportedError(outcome.message ?? 'Unsupported annotation replacement.');
+      case _AnnotUpdateErrorKind.loadFailed:
+        throw PdfException(outcome.message ?? 'Failed to replace annotation.');
+    }
+  }
+
+  @override
+  Future<bool> removeAnnotation(int index) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) return false;
+    final removed = await document._computeWithArena(_removePageAnnotation, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      index: index,
+    ));
+    if (removed) {
+      document._notifyPageContentChanged(this);
+    }
+    return removed;
+  }
+
+  @override
+  Future<List<PdfFormField>> loadFormFields() async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    final result = await document._computeWithArena(_loadPageFormFields, (
+      document: document.document.address,
+      formHandle: document.formHandle.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+    ));
+    if (!_canReadPageObjects) throw StateError('Page is no longer available.');
+    return result;
+  }
+
+  @override
+  Future<PdfFormField> updateFormField(PdfFormField field, {bool ignoreReadOnly = false}) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    validateEditableFormField(field);
+    final outcome = await document._computeWithArena(_updatePageFormField, (
+      document: document.document.address,
+      formHandle: document.formHandle.address,
+      pageNumber: pageNumber,
+      bbLeft: bbLeft,
+      bbBottom: bbBottom,
+      field: field,
+      ignoreReadOnly: ignoreReadOnly,
+    ));
+    final updated = unwrapFormFieldUpdateResult(outcome, field.annotationIndex);
+    if (outcome.affectedPageIndices.length > 1) {
+      document._notifyPagesContentChanged(outcome.affectedPageIndices.toSet());
+    } else {
+      document._notifyPageContentChanged(this);
+    }
+    return updated;
+  }
+
+  @override
+  Future<PdfFormActionResult> activateFormButton(int annotationIndex) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (annotationIndex < 0) throw RangeError.value(annotationIndex, 'annotationIndex');
+    final result = await document._computeWithArena(_activatePageFormButton, (
+      document: document.document.address,
+      formHandle: document.formHandle.address,
+      pageNumber: pageNumber,
+      annotationIndex: annotationIndex,
+    ));
+    if (result.didModifyForm) {
+      document._notifyPageContentChanged(this);
+    }
+    return result;
+  }
+
+  static PdfFormActionResult _activatePageFormButton(
+    Arena arena,
+    ({int document, int formHandle, int pageNumber, int annotationIndex}) params,
+  ) => pdfiumActivateFormButton(
+    docAddress: params.document,
+    formHandleAddress: params.formHandle,
+    pageIndex: params.pageNumber - 1,
+    annotationIndex: params.annotationIndex,
+  );
+
+  static List<PdfFormField> _loadPageFormFields(
+    Arena arena,
+    ({int document, int formHandle, int pageNumber, double bbLeft, double bbBottom}) params,
+  ) => pdfiumLoadFormFields(
+    docAddress: params.document,
+    formHandleAddress: params.formHandle,
+    pageIndex: params.pageNumber - 1,
+    bbLeft: params.bbLeft,
+    bbBottom: params.bbBottom,
+  );
+
+  static PdfiumFormFieldUpdateResult _updatePageFormField(
+    Arena arena,
+    ({
+      int document,
+      int formHandle,
+      int pageNumber,
+      double bbLeft,
+      double bbBottom,
+      PdfFormField field,
+      bool ignoreReadOnly,
+    })
+    params,
+  ) => pdfiumUpdateFormField(
+    docAddress: params.document,
+    formHandleAddress: params.formHandle,
+    pageIndex: params.pageNumber - 1,
+    bbLeft: params.bbLeft,
+    bbBottom: params.bbBottom,
+    field: params.field,
+    ignoreReadOnly: params.ignoreReadOnly,
+  );
+
   static PdfRect _rectFromLTRBBuffer(Pointer<Double> buffer, double bbLeft, double bbBottom) {
     final left = buffer[0] - bbLeft;
     final top = buffer[1] - bbBottom;
@@ -2671,12 +3067,20 @@ class _PdfPagePdfium extends PdfPage
 
 typedef _ImageObjectsParams = ({int docHandle, int pageNumber, double bbLeft, double bbBottom});
 
+typedef _BoundsRect = ({double left, double bottom, double right, double top});
+
 typedef _ImageObjectInfo = ({
   List<int> path,
+  bool clippedEmpty,
   double left,
   double top,
   double right,
   double bottom,
+  double unclippedLeft,
+  double unclippedTop,
+  double unclippedRight,
+  double unclippedBottom,
+  List<double>? transform,
   int width,
   int height,
 });
@@ -2685,6 +3089,8 @@ typedef _ImageObjectWalker = ({
   Pointer<pdfium_bindings.FS_QUADPOINTSF> quad,
   Pointer<UnsignedInt> sizes,
   Pointer<pdfium_bindings.FS_MATRIX> matrix,
+  Pointer<Float> pointX,
+  Pointer<Float> pointY,
   List<_ImageObjectInfo> infos,
 });
 
@@ -2701,6 +3107,8 @@ class _PdfPageImageObjectPdfium implements PdfPageImageObject {
     required this.page,
     required this.path,
     required this.bounds,
+    required this.clippedBounds,
+    required this.transform,
     required this.width,
     required this.height,
   });
@@ -2713,6 +3121,14 @@ class _PdfPageImageObjectPdfium implements PdfPageImageObject {
 
   @override
   final PdfRect bounds;
+
+  final PdfRect? clippedBounds;
+  final List<double>? transform;
+
+  @override
+  late final PdfPageClippedImage? clipped = clippedBounds == null
+      ? null
+      : PdfPageClippedImage.fromPlacement(image: this, bounds: clippedBounds!, transform: transform);
 
   @override
   final int width;

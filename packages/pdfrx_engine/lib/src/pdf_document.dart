@@ -27,6 +27,13 @@ abstract class PdfDocument {
   /// Determine whether the PDF file is encrypted or not.
   bool get isEncrypted;
 
+  /// Whether the in-memory document has unsaved modifications (such as page
+  /// structure edits or annotation edits).
+  ///
+  /// When `true`, callers should avoid reopening the document from its original
+  /// source because doing so would discard the in-memory edits.
+  bool get hasUnsavedChanges => false;
+
   /// PdfDocument must have [dispose] function.
   Future<void> dispose();
 
@@ -400,6 +407,46 @@ extension PdfDocumentMetadataLoading on PdfDocument {
       if (!snapshot[pageNumber - 1].isLoaded) unloaded.add(pageNumber);
     }
     if (unloaded.isNotEmpty) await reloadPages(pageNumbersToReload: unloaded.toList());
+  }
+}
+
+/// Optional backend support for deferring and coalescing page status change
+/// notifications across multiple edits into a single
+/// [PdfDocumentPageStatusChangedEvent].
+///
+/// Consumers should call [PdfDocumentBatchUpdates.batchUpdates], which falls
+/// back to executing the callback directly on backends that do not implement
+/// this interface.
+abstract interface class PdfDocumentUpdateBatcher {
+  /// Executes [action] while deferring and coalescing
+  /// [PdfDocumentPageStatusChangedEvent] notifications on this document.
+  ///
+  /// Nested calls are supported; buffered changes are merged per page and
+  /// emitted once when the outermost [batchUpdates] call completes (including
+  /// when [action] throws, if any edits were already applied).
+  Future<T> batchUpdates<T>(FutureOr<T> Function() action);
+}
+
+/// Batch update support that remains compatible with custom [PdfDocument]
+/// implementations.
+extension PdfDocumentBatchUpdates on PdfDocument {
+  /// Executes [action] while deferring and coalescing
+  /// [PdfDocumentPageStatusChangedEvent] notifications on this document.
+  ///
+  /// Use this when applying many edits at once (such as bulk annotation
+  /// additions, moves, pastes, deletions, or batch undo/redo) so viewers
+  /// re-render each affected page once at the end instead of after every
+  /// individual mutation.
+  ///
+  /// Nested calls are supported. On backends that do not implement
+  /// [PdfDocumentUpdateBatcher], [action] runs directly with normal
+  /// per-mutation notifications.
+  Future<T> batchUpdates<T>(FutureOr<T> Function() action) async {
+    final document = this;
+    if (document is PdfDocumentUpdateBatcher) {
+      return await (document as PdfDocumentUpdateBatcher).batchUpdates(action);
+    }
+    return await action();
   }
 }
 

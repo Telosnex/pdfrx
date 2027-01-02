@@ -1,3 +1,21 @@
+# 0.12.0
+
+- Add standard PDF annotation inspection and editing APIs via `PdfPageAnnotationEditing` (`supportsAnnotationEditing`, `loadAnnotations`, `addAnnotation`, `updateAnnotation`, `replaceAnnotation`, `removeAnnotation`) backed by a `sealed class PdfAnnotation` hierarchy (`PdfTextMarkupAnnotation`, `PdfTextAnnotation`, `PdfFreeTextAnnotation`, `PdfShapeAnnotation`, `PdfInkAnnotation`, `PdfUnknownAnnotation`) with optional `/NM` (`name`) identifiers. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+- Add `prepareFreeTextAppearance(...)` and `createFreeTextFontResolverFromManager(...)` for wrapped, multilingual (CJK / RTL / non-Latin), custom-font-embedded (including TrueType Collection `.ttc` extraction), and emoji-containing `PdfFreeTextAnnotation` appearances. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+- Add `PdfDocument.hasUnsavedChanges`, `PdfPageStatusModified.isTextChanged` (defaulting to `isContentChanged`, set to `false` on annotation-only updates), and `PdfDocument.batchUpdates(...)` (`PdfDocumentUpdateBatcher` / `PdfPageStatusChangeBatcher`) to coalesce page status change events across bulk edits. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+
+# 0.11.2
+
+- Require `pdfium_dart` 0.4.6 or later to bundle PDFium chromium/8244. [#943](https://github.com/espresso3389/pdfrx/issues/943)
+
+# 0.11.1
+
+- Prevent `PdfDocument.loadOutline()` from looping forever on PDFs with circular outline references (`/Next` or `/First` cycles) by tracking visited bookmark entries during traversal. [#940](https://github.com/espresso3389/pdfrx/issues/940), [#941](https://github.com/espresso3389/pdfrx/pull/941)
+
+# 0.11.0
+
+- Add `PdfPageImageObject.clipped` (`PdfPageClippedImage?`) to expose the visible bounding rectangle intersected with PDF clipping paths, enclosing form XObject `/BBox` rectangles, and the page's visible box, along with cropped pixel decoding via `loadImage()`. `PdfPageImageObject.bounds` and `loadImage()` keep their unclipped behavior. **Backend compatibility:** custom `PdfPageImageObject` implementations must implement `clipped`. [#938](https://github.com/espresso3389/pdfrx/issues/938)
+
 # 0.10.9
 
 - Wrap PDFium's `FPDF_SYSFONTINFO` callbacks with `PdfiumFontTrampoline` so system font lookups inside `suspendPdfiumWorkerDuringAction` and `PdfDocument.useNativeDocumentHandle` fall back to PDFium's default C++ system font mapper instead of aborting the Dart VM (`Cannot invoke native callback from a different isolate`). [#928](https://github.com/espresso3389/pdfrx/issues/928)

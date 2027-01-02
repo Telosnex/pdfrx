@@ -1,3 +1,28 @@
+# 3.10.0
+
+- Add standard PDF annotation editing (`PdfPageAnnotationEditing`) and `PdfDocument.batchUpdates(...)` on native PDFium and Web WASM (`pdfrx_engine` 0.12.0), including `Highlight`, `Underline`, `Squiggly`, `StrikeOut`, `Text` (sticky note), `FreeText` (with custom fonts and rasterized emoji runs), `Square`, `Circle`, and `Ink` annotations, `/NM` identifiers, and atomic `replaceAnnotation`. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+- Preserve active text selections and cached page text in `PdfViewer` during annotation-only updates (`PdfPageStatusModified.isTextChanged == false`), retain dirty page bitmaps as placeholders while re-rendering in-place content edits to prevent blank-white flicker, and guard `PdfViewerController.associateFontManager(...)` against reloading from disk when `hasUnsavedChanges` is `true`. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+- Clear Web PDFium form-fill callback structures before `FPDFDOC_InitFormFillEnvironment` so uninitialized memory does not trigger invalid callbacks in Web WASM. [#944](https://github.com/espresso3389/pdfrx/pull/944)
+
+# 3.9.2
+
+- Updated bundled native PDFium binaries and Web WASM (`pdfium.wasm`) to chromium/8244 (`pdfium_flutter` 0.4.5, `pdfrx_engine` 0.11.2). [#943](https://github.com/espresso3389/pdfrx/issues/943)
+
+# 3.9.1
+
+- Prevent `PdfDocument.loadOutline()` from looping forever on PDFs with circular outline references on native PDFium and Web. [#940](https://github.com/espresso3389/pdfrx/issues/940), [#941](https://github.com/espresso3389/pdfrx/pull/941)
+
+# 3.9.0
+
+- Add `PdfPageImageObject.clipped` (`PdfPageClippedImage?`) on native PDFium and Web to obtain visible bounds clipped by PDF clipping paths, enclosing form XObject `/BBox` rectangles, and the page's visible box, as well as cropped pixel decoding. `PdfPageImageObject.bounds` and `loadImage()` keep their unclipped behavior. [#938](https://github.com/espresso3389/pdfrx/issues/938)
+- Release retained partial page images from a replaced document when all replacement partial render retries fail, so the new document's preview is revealed instead of keeping a stale crop painted over it. [#939](https://github.com/espresso3389/pdfrx/pull/939)
+
+# 3.8.2
+
+- Stop active scroll physics when `PdfViewer`'s document is replaced, and retain rendered page images as placeholders while reloading a document under the same key with the same page count to avoid a blank flash. [#933](https://github.com/espresso3389/pdfrx/pull/933)
+- Apply `initialPageNumber` and initial zoom on the first laid-out frame instead of painting one frame at the identity matrix (zoom `1.0`, page `1`). [#935](https://github.com/espresso3389/pdfrx/issues/935)
+- Restrict the `PdfViewer` page long-press recognizer to touch and stylus so holding the mouse button before dragging still performs normal mouse text selection. [#937](https://github.com/espresso3389/pdfrx/issues/937)
+
 # 3.8.1
 
 - Require `pdfrx_engine` 0.10.9 or later so system font lookups inside `suspendPdfiumWorkerDuringAction` and `PdfDocument.useNativeDocumentHandle` safely fall back without aborting the Dart VM. [#928](https://github.com/espresso3389/pdfrx/issues/928)
