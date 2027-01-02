@@ -17,7 +17,7 @@ A platform-agnostic PDF rendering and manipulation API built on top of [PDFium](
 
 - Pure Dart package (no Flutter dependencies)
 - Provides low-level PDF document API for viewing and editing
-- Supports page re-arrangement, PDF combining, image import, and document manipulation
+- Supports annotation editing, page re-arrangement, PDF combining, image import, and document manipulation
 - Can be used in CLI applications or non-Flutter Dart projects
 - Supports all platforms: Android, iOS, Windows, macOS, Linux
 
@@ -31,7 +31,7 @@ A cross-platform PDF viewer and manipulation plugin for Flutter.
 - Built on top of [pdfrx_engine](https://pub.dev/packages/pdfrx_engine)
 - Provides high-level viewer widgets and overlays
 - Includes text selection, search, zoom controls, and more
-- Supports PDF editing features like page manipulation, document combining, and image import
+- Supports PDF editing features like annotation editing, page manipulation, document combining, and image import
 
 [View repo](packages/pdfrx/) | [API reference](https://pub.dev/documentation/pdfrx/latest/)
 
@@ -66,7 +66,7 @@ Flutter FFI plugin for [PDFium](https://pdfium.googlesource.com/pdfium/) integra
 - Supports Android, iOS, Windows, macOS, and Linux
 - Provides the platform packaging needed to deploy PDFium in Flutter apps
 - Uses Dart native assets for Android, Linux, and Windows
-- Uses the iOS/macOS PDFium XCFramework through CocoaPods or Swift Package Manager
+- Uses the iOS/macOS PDFium XCFramework through Swift Package Manager (CocoaPods support is deprecated)
 - Includes low-level PDFium FFI bindings
 
 [View repo](packages/pdfium_flutter/) | [API reference](https://pub.dev/documentation/pdfium_flutter/latest/)
@@ -87,7 +87,7 @@ Add [pdfrx](https://pub.dev/packages/pdfrx) to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  pdfrx: ^3.8.1
+  pdfrx: ^3.10.0
 ```
 
 ### For Pure Dart Applications
@@ -96,7 +96,7 @@ Add [pdfrx_engine](https://pub.dev/packages/pdfrx_engine) to your `pubspec.yaml`
 
 ```yaml
 dependencies:
-  pdfrx_engine: ^0.10.9
+  pdfrx_engine: ^0.12.0
 ```
 
 ## Documentation

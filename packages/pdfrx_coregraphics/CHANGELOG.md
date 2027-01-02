@@ -1,3 +1,22 @@
+# 0.8.0
+
+- Add PDFKit-backed annotation editing (`loadAnnotations`, `addAnnotation`, `updateAnnotation`, `replaceAnnotation`, `removeAnnotation`) for Highlight, Underline, StrikeOut, Text, FreeText, Square, Circle, and Ink annotations, full unencrypted PDF saving via `encodePdf()`, `hasUnsavedChanges`, and `PdfDocument.batchUpdates(...)`. [#945](https://github.com/espresso3389/pdfrx/pull/945)
+- Update to `pdfrx_engine` 0.12.0 for use with `pdfrx` 3.10.0.
+
+# 0.7.2
+
+- Collapse the active clip region when a clipping operator (`W` / `W*`) is applied to an empty path during `PdfPage.loadImages()` scanning. [#938](https://github.com/espresso3389/pdfrx/issues/938)
+- Updated to `pdfrx_engine` 0.11.2.
+
+# 0.7.1
+
+- Prevent `PdfDocument.loadOutline()` on iOS and macOS from looping forever on PDFs with circular outline references by tracking visited outline dictionaries during traversal. [#940](https://github.com/espresso3389/pdfrx/issues/940), [#941](https://github.com/espresso3389/pdfrx/pull/941)
+
+# 0.7.0
+
+- Implement `PdfPageImageObject.clipped` on iOS and macOS, intersecting image bounds with PDF clipping paths, form XObject `/BBox`, and the page `CropBox`, and supporting cropped bitmap decoding. [#938](https://github.com/espresso3389/pdfrx/issues/938)
+- Update to `pdfrx_engine` 0.11.0 for use with `pdfrx` 3.9.0.
+
 # 0.6.1
 
 - Support dark rendering on iOS and macOS. Both `darkMode` and `invertColors` invert the entire page, including embedded images. [#916](https://github.com/espresso3389/pdfrx/pull/916)

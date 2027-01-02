@@ -513,13 +513,16 @@ class PdfrxEntryFunctionsWasmImpl extends PdfrxEntryFunctions {
   PdfrxBackendType get backendType => PdfrxBackendType.pdfiumWasm;
 }
 
-class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
+class _PdfDocumentWasm extends PdfDocument
+    implements PdfPageMetadataLoader, PdfDocumentUpdateBatcher, PdfDocumentFormInfo {
   _PdfDocumentWasm._(
     this.document, {
     required super.sourceName,
     required bool useProgressiveLoading,
     this.disposeCallback,
-  }) : permissions = parsePermissions(document) {
+  }) : permissions = parsePermissions(document),
+       formType = _wasmFormTypeFromPdfium((document['formType'] as num?)?.toInt() ?? 0) {
+    _openDocuments.add(this);
     _pages = parsePages(this, document['pages'] as List<dynamic>);
     _nativePageCount = _pages.length;
     updateMissingFonts(document['missingFonts']);
@@ -527,6 +530,8 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
       _notifyDocumentLoadComplete();
     }
   }
+
+  static final _openDocuments = <_PdfDocumentWasm>{};
 
   void _notifyDocumentLoadComplete() {
     if (!isDisposed && !_documentLoadCompleteNotified) {
@@ -537,6 +542,8 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
 
   final Map<Object?, dynamic> document;
   final void Function()? disposeCallback;
+  @override
+  final PdfFormType formType;
   bool isDisposed = false;
   Future<void>? _disposeFuture;
   bool _documentLoadCompleteNotified = false;
@@ -580,6 +587,7 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
   Future<void> dispose() => _disposeFuture ??= _dispose();
 
   Future<void> _dispose() async {
+    _openDocuments.remove(this);
     isDisposed = true;
     subject.close();
     try {
@@ -754,6 +762,11 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
   ///
   /// [pages] automatically keeps consistency and also notifies page changes.
   late List<PdfPage> _pages;
+  var _hasPageEdits = false;
+  var _hasAnnotationEdits = false;
+
+  @override
+  bool get hasUnsavedChanges => _hasPageEdits || _hasAnnotationEdits;
 
   @override
   List<PdfPage> get pages => _pages;
@@ -763,6 +776,7 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
     if (_assembling) {
       throw StateError('Cannot change pages while assembly is in progress');
     }
+    _hasPageEdits = true;
     _setPages(newPages);
   }
 
@@ -815,8 +829,62 @@ class _PdfDocumentWasm extends PdfDocument implements PdfPageMetadataLoader {
     if (changes.isNotEmpty || pages.length != previousPageCount) {
       _documentLoadCompleteNotified = false;
       if (!isDisposed) {
-        subject.add(PdfDocumentPageStatusChangedEvent(this, changes: changes));
+        _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
       }
+    }
+  }
+
+  final _statusChangeBatcher = PdfPageStatusChangeBatcher();
+
+  void _emitPageStatusChanged(Map<int, PdfPageStatusChange> changes) {
+    if (!isDisposed) {
+      subject.add(PdfDocumentPageStatusChangedEvent(this, changes: changes));
+    }
+  }
+
+  @override
+  Future<T> batchUpdates<T>(FutureOr<T> Function() action) => _statusChangeBatcher.run(action, _emitPageStatusChanged);
+
+  void _notifyPageContentChanged(_PdfPageWasm page) {
+    _hasAnnotationEdits = true;
+    for (final doc in _openDocuments.toList()) {
+      doc._notifyOwnPageContentChanged(page);
+    }
+  }
+
+  void _notifyPagesContentChanged(Set<int> affectedPageIndices) {
+    if (affectedPageIndices.isEmpty) return;
+    _hasAnnotationEdits = true;
+    for (final doc in _openDocuments.toList()) {
+      doc._notifyOwnPagesContentChanged(this, affectedPageIndices);
+    }
+  }
+
+  void _notifyOwnPagesContentChanged(_PdfDocumentWasm sourceDoc, Set<int> affectedPageIndices) {
+    if (isDisposed) return;
+    final changes = <int, PdfPageStatusChange>{};
+    for (var i = 0; i < _pages.length; i++) {
+      final raw = _pages[i].unwrap<_PdfPageWasm>();
+      if (raw != null && identical(raw.document, sourceDoc) && affectedPageIndices.contains(raw.pageNumber - 1)) {
+        changes[i + 1] = PdfPageStatusChange.modified(page: _pages[i], isContentChanged: true, isTextChanged: false);
+      }
+    }
+    if (changes.isNotEmpty) {
+      _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
+    }
+  }
+
+  void _notifyOwnPageContentChanged(_PdfPageWasm page) {
+    if (isDisposed) return;
+    final changes = <int, PdfPageStatusChange>{};
+    for (var i = 0; i < _pages.length; i++) {
+      if (identical(_pages[i].unwrap<_PdfPageWasm>(), page)) {
+        changes[i + 1] = PdfPageStatusChange.modified(page: _pages[i], isContentChanged: true, isTextChanged: false);
+      }
+    }
+    if (changes.isNotEmpty) {
+      _hasAnnotationEdits = true;
+      _statusChangeBatcher.emitOrBuffer(changes, _emitPageStatusChanged);
     }
   }
 
@@ -1018,7 +1086,7 @@ bool supportsWorkerBitmap(
 }
 
 class _WasmPageImage implements PdfPageImageObject {
-  _WasmPageImage(this.page, this.path, this.width, this.height, this.bounds);
+  _WasmPageImage(this.page, this.path, this.width, this.height, this.bounds, this._clippedBounds, this._transform);
   @override
   final _PdfPageWasm page;
   final List<int> path;
@@ -1028,6 +1096,13 @@ class _WasmPageImage implements PdfPageImageObject {
   final int height;
   @override
   final PdfRect bounds;
+  final PdfRect? _clippedBounds;
+  final List<double>? _transform;
+
+  @override
+  late final PdfPageClippedImage? clipped = _clippedBounds == null
+      ? null
+      : PdfPageClippedImage.fromPlacement(image: this, bounds: _clippedBounds, transform: _transform);
 
   @override
   Future<PdfRawImage?> loadImage() async {
@@ -1051,7 +1126,9 @@ class _WasmPageImage implements PdfPageImageObject {
   }
 }
 
-class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStructTreeSource {
+class _PdfPageWasm extends PdfPage
+    with PdfPageLinkCache
+    implements PdfPageStructTreeSource, PdfPageAnnotationEditor, PdfPageFormEditor {
   _PdfPageWasm(
     this.document,
     int pageIndex,
@@ -1142,6 +1219,8 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStruc
       (result['images'] as List).map((value) {
         final item = value as Map;
         final rect = (item['bounds'] as List).cast<num>();
+        final clippedRect = (item['clippedBounds'] as List?)?.cast<num>();
+        final rawTransform = (item['transform'] as List?)?.cast<num>();
         return _WasmPageImage(
           this,
           (item['path'] as List).cast<num>().map((index) => index.toInt()).toList(),
@@ -1153,6 +1232,24 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStruc
             rect[2].toDouble() - bbLeft,
             rect[3].toDouble() - bbBottom,
           ),
+          clippedRect == null
+              ? null
+              : PdfRect(
+                  clippedRect[0].toDouble() - bbLeft,
+                  clippedRect[1].toDouble() - bbBottom,
+                  clippedRect[2].toDouble() - bbLeft,
+                  clippedRect[3].toDouble() - bbBottom,
+                ),
+          rawTransform == null
+              ? null
+              : [
+                  rawTransform[0].toDouble(),
+                  rawTransform[1].toDouble(),
+                  rawTransform[2].toDouble(),
+                  rawTransform[3].toDouble(),
+                  rawTransform[4].toDouble() - bbLeft,
+                  rawTransform[5].toDouble() - bbBottom,
+                ],
         );
       }),
     );
@@ -1186,6 +1283,227 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStruc
     if (result == null || !_canReadPageObjects) throw StateError('Page is no longer available');
     document.updateMissingFonts(result['missingFonts']);
     return resolvePdfiumStructure(result, detail, pageNumber, bbLeft, bbBottom);
+  }
+
+  @override
+  Future<List<PdfAnnotation>> loadAnnotations() async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    final result = await document._runIfOpen(
+      () => _sendCommand('loadAnnotations', parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1}),
+    );
+    if (result == null || !_canReadPageObjects) throw StateError('Page is no longer available.');
+    return List<PdfAnnotation>.unmodifiable([
+      for (final raw in result['annotations'] as List)
+        _annotationFromWasmMap(raw as Map<Object?, dynamic>, bbLeft, bbBottom),
+    ]);
+  }
+
+  @override
+  Future<PdfAnnotation> addAnnotation(PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    _validateEditableWasmAnnotation(annotation, isAdd: true);
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'addAnnotation',
+        parameters: {
+          ...document._workerParameters,
+          'pageIndex': pageNumber - 1,
+          'annotation': _annotationToWasmMap(annotation, bbLeft, bbBottom),
+        },
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    document._notifyPageContentChanged(this);
+    return _annotationFromWasmMap(result['annotation'] as Map<Object?, dynamic>, bbLeft, bbBottom);
+  }
+
+  @override
+  Future<PdfAnnotation> updateAnnotation(int index, PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) throw RangeError.value(index, 'index', 'Must be non-negative.');
+    _validateEditableWasmAnnotation(annotation, isAdd: false);
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'updateAnnotation',
+        parameters: {
+          ...document._workerParameters,
+          'pageIndex': pageNumber - 1,
+          'index': index,
+          'annotation': _annotationToWasmMap(annotation, bbLeft, bbBottom),
+        },
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    final errorKind = result['errorKind'] as String?;
+    switch (errorKind) {
+      case 'none':
+        document._notifyPageContentChanged(this);
+        return _annotationFromWasmMap(result['annotation'] as Map<Object?, dynamic>, bbLeft, bbBottom);
+      case 'outOfRange':
+        final count = (result['count'] as num).toInt();
+        throw RangeError.range(index, 0, count - 1, 'index');
+      case 'subtypeMismatch':
+      case 'quadShrink':
+        throw ArgumentError(result['message'] as String?);
+      case 'unsupported':
+        throw UnsupportedError((result['message'] as String?) ?? 'Unsupported annotation update.');
+      default:
+        throw PdfException((result['message'] as String?) ?? 'Failed to update annotation.');
+    }
+  }
+
+  @override
+  Future<PdfAnnotation> replaceAnnotation(int index, PdfAnnotation annotation) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) throw RangeError.value(index, 'index', 'Must be non-negative.');
+    _validateEditableWasmAnnotation(annotation, isAdd: true);
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'replaceAnnotation',
+        parameters: {
+          ...document._workerParameters,
+          'pageIndex': pageNumber - 1,
+          'index': index,
+          'annotation': _annotationToWasmMap(annotation, bbLeft, bbBottom),
+        },
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    final errorKind = result['errorKind'] as String?;
+    switch (errorKind) {
+      case 'none':
+        document._notifyPageContentChanged(this);
+        return _annotationFromWasmMap(result['annotation'] as Map<Object?, dynamic>, bbLeft, bbBottom);
+      case 'outOfRange':
+        final count = (result['count'] as num).toInt();
+        throw RangeError.range(index, 0, count - 1, 'index');
+      case 'subtypeMismatch':
+      case 'quadShrink':
+        throw ArgumentError(result['message'] as String?);
+      case 'unsupported':
+        throw UnsupportedError((result['message'] as String?) ?? 'Unsupported annotation replacement.');
+      default:
+        throw PdfException((result['message'] as String?) ?? 'Failed to replace annotation.');
+    }
+  }
+
+  @override
+  Future<bool> removeAnnotation(int index) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (index < 0) return false;
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'removeAnnotation',
+        parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1, 'index': index},
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    final removed = result['removed'] as bool;
+    if (removed) {
+      document._notifyPageContentChanged(this);
+    }
+    return removed;
+  }
+
+  @override
+  Future<List<PdfFormField>> loadFormFields() async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    final result = await document._runIfOpen(
+      () => _sendCommand('loadFormFields', parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1}),
+    );
+    if (result == null || !_canReadPageObjects) throw StateError('Page is no longer available.');
+    return List<PdfFormField>.unmodifiable([
+      for (final raw in (result['fields'] as List? ?? const []))
+        _formFieldFromWasmMap(raw as Map<Object?, dynamic>, bbLeft, bbBottom),
+    ]);
+  }
+
+  @override
+  Future<PdfFormField> updateFormField(PdfFormField field, {bool ignoreReadOnly = false}) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    _validateEditableWasmFormField(field);
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'updateFormField',
+        parameters: {
+          ...document._workerParameters,
+          'pageIndex': pageNumber - 1,
+          'field': _formFieldToWasmMap(field),
+          'ignoreReadOnly': ignoreReadOnly,
+        },
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    final errorKind = result['errorKind'] as String?;
+    switch (errorKind) {
+      case 'none':
+        final rawAffected = result['affectedPageIndices'] as List?;
+        if (rawAffected != null && rawAffected.length > 1) {
+          document._notifyPagesContentChanged({for (final p in rawAffected) (p as num).toInt()});
+        } else {
+          document._notifyPageContentChanged(this);
+        }
+        return _formFieldFromWasmMap(result['field'] as Map<Object?, dynamic>, bbLeft, bbBottom);
+      case 'outOfRange':
+        if (result['message'] case final String msg) {
+          throw RangeError(msg);
+        }
+        final count = (result['count'] as num).toInt();
+        throw RangeError.range(field.annotationIndex, 0, count - 1, 'annotationIndex');
+      case 'notWidget':
+      case 'typeMismatch':
+      case 'invalidArgument':
+        throw ArgumentError((result['message'] as String?) ?? 'Invalid form field update.');
+      case 'readOnly':
+      case 'unsupported':
+        throw UnsupportedError((result['message'] as String?) ?? 'Form field cannot be edited.');
+      default:
+        throw PdfException((result['message'] as String?) ?? 'Failed to update form field.');
+    }
+  }
+
+  @override
+  Future<PdfFormActionResult> activateFormButton(int annotationIndex) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available.');
+    if (annotationIndex < 0) throw RangeError.value(annotationIndex, 'annotationIndex');
+    final result = await document._runIfOpen(
+      () => _sendCommand(
+        'activateFormButton',
+        parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1, 'annotationIndex': annotationIndex},
+      ),
+    );
+    if (result == null) throw StateError('Page is no longer available.');
+    final map = result as Map;
+    final didModify = (map['didModifyForm'] as bool?) ?? false;
+    if (didModify) {
+      document._notifyPageContentChanged(this);
+    }
+    final uriStr = map['uri'] as String?;
+    final rawDest = map['dest'] as Map?;
+    PdfDest? dest;
+    if (rawDest != null) {
+      final pageNum = (rawDest['pageNumber'] as num).toInt();
+      final zoomMode = (rawDest['zoomMode'] as num?)?.toInt() ?? 0;
+      final params = (rawDest['params'] as List?)?.map((e) => (e as num?)?.toDouble()).toList(growable: false);
+      final command = switch (zoomMode) {
+        1 => PdfDestCommand.xyz,
+        2 => PdfDestCommand.fit,
+        3 => PdfDestCommand.fitH,
+        4 => PdfDestCommand.fitV,
+        5 => PdfDestCommand.fitR,
+        6 => PdfDestCommand.fitB,
+        7 => PdfDestCommand.fitBH,
+        8 => PdfDestCommand.fitBV,
+        _ => PdfDestCommand.unknown,
+      };
+      dest = PdfDest(pageNum, command, params != null && params.isNotEmpty ? params : null);
+    }
+    return PdfFormActionResult(
+      uri: uriStr != null ? Uri.tryParse(uriStr) : null,
+      dest: dest,
+      namedAction: map['namedAction'] as String?,
+      didModifyForm: didModify,
+    );
   }
 
   @override
@@ -1373,4 +1691,618 @@ PdfDest? _pdfDestFromMap(dynamic dest) {
     PdfDestCommand.parse(dest['command'] as String),
     params.map((p) => p as double).toList(),
   );
+}
+
+const _wasmAnnotText = 1;
+const _wasmAnnotSquare = 5;
+const _wasmAnnotCircle = 6;
+const _wasmAnnotHighlight = 9;
+const _wasmAnnotUnderline = 10;
+const _wasmAnnotSquiggly = 11;
+const _wasmAnnotStrikeOut = 12;
+const _wasmAnnotInk = 15;
+
+PdfAnnotationSubtype _wasmSubtypeFromPdfium(int subtype) => switch (subtype) {
+  1 => PdfAnnotationSubtype.text,
+  2 => PdfAnnotationSubtype.link,
+  3 => PdfAnnotationSubtype.freeText,
+  4 => PdfAnnotationSubtype.line,
+  5 => PdfAnnotationSubtype.square,
+  6 => PdfAnnotationSubtype.circle,
+  7 => PdfAnnotationSubtype.polygon,
+  8 => PdfAnnotationSubtype.polyLine,
+  9 => PdfAnnotationSubtype.highlight,
+  10 => PdfAnnotationSubtype.underline,
+  11 => PdfAnnotationSubtype.squiggly,
+  12 => PdfAnnotationSubtype.strikeOut,
+  13 => PdfAnnotationSubtype.stamp,
+  14 => PdfAnnotationSubtype.caret,
+  15 => PdfAnnotationSubtype.ink,
+  16 => PdfAnnotationSubtype.popup,
+  17 => PdfAnnotationSubtype.fileAttachment,
+  18 => PdfAnnotationSubtype.sound,
+  19 => PdfAnnotationSubtype.movie,
+  20 => PdfAnnotationSubtype.widget,
+  21 => PdfAnnotationSubtype.screen,
+  22 => PdfAnnotationSubtype.printerMark,
+  23 => PdfAnnotationSubtype.trapNet,
+  24 => PdfAnnotationSubtype.watermark,
+  25 => PdfAnnotationSubtype.threeD,
+  26 => PdfAnnotationSubtype.richMedia,
+  27 => PdfAnnotationSubtype.xfaWidget,
+  28 => PdfAnnotationSubtype.redact,
+  _ => PdfAnnotationSubtype.unknown,
+};
+
+int _wasmSubtypeToPdfium(PdfAnnotationSubtype subtype) => switch (subtype) {
+  PdfAnnotationSubtype.text => _wasmAnnotText,
+  PdfAnnotationSubtype.freeText => 3,
+  PdfAnnotationSubtype.square => _wasmAnnotSquare,
+  PdfAnnotationSubtype.circle => _wasmAnnotCircle,
+  PdfAnnotationSubtype.highlight => _wasmAnnotHighlight,
+  PdfAnnotationSubtype.underline => _wasmAnnotUnderline,
+  PdfAnnotationSubtype.squiggly => _wasmAnnotSquiggly,
+  PdfAnnotationSubtype.strikeOut => _wasmAnnotStrikeOut,
+  PdfAnnotationSubtype.ink => _wasmAnnotInk,
+  _ => throw UnsupportedError('Annotation subtype ${subtype.name} is not supported for editing.'),
+};
+
+void _validateEditableWasmAnnotation(PdfAnnotation annotation, {required bool isAdd}) {
+  switch (annotation) {
+    case PdfTextMarkupAnnotation():
+      if (annotation.rects.isEmpty) {
+        throw ArgumentError.value(annotation.rects, 'annotation.rects', 'Must contain at least one rectangle.');
+      }
+    case PdfInkAnnotation():
+      if (annotation.strokes.isEmpty || annotation.strokes.any((s) => s.isEmpty)) {
+        throw ArgumentError.value(
+          annotation.strokes,
+          'annotation.strokes',
+          'Must contain at least one non-empty stroke.',
+        );
+      }
+    case PdfFreeTextAnnotation():
+      if (!annotation.fontSize.isFinite || annotation.fontSize <= 0) {
+        throw ArgumentError.value(annotation.fontSize, 'annotation.fontSize', 'Font size must be positive and finite.');
+      }
+      if (!annotation.borderWidth.isFinite || annotation.borderWidth < 0) {
+        throw ArgumentError.value(
+          annotation.borderWidth,
+          'annotation.borderWidth',
+          'Border width must be non-negative and finite.',
+        );
+      }
+    case PdfTextAnnotation():
+      if (isAdd && annotation.iconName != null) {
+        throw UnsupportedError(
+          'PDFium does not provide an API to write sticky-note iconName as a PDF name object; '
+          'omit iconName or use the CoreGraphics backend.',
+        );
+      }
+    case PdfShapeAnnotation():
+      break;
+    case PdfUnknownAnnotation():
+      throw UnsupportedError('Annotation subtype ${annotation.subtype.name} is not supported for editing.');
+  }
+}
+
+Map<String, Object?> _annotationToWasmMap(PdfAnnotation annotation, double bbLeft, double bbBottom) {
+  final rect = annotation.rect!;
+  final map = <String, Object?>{
+    'subtype': _wasmSubtypeToPdfium(annotation.subtype),
+    'rect': [rect.left + bbLeft, rect.top + bbBottom, rect.right + bbLeft, rect.bottom + bbBottom],
+    'name': annotation.name,
+    'color': annotation.color,
+    'flags': annotation.flags,
+    'title': annotation.title,
+    'content': annotation.content,
+    'subject': annotation.subject,
+    'modificationDate': annotation.modificationDate?.pdfDateString,
+    'creationDate': annotation.creationDate?.pdfDateString,
+  };
+  switch (annotation) {
+    case PdfTextMarkupAnnotation():
+      map['rects'] = [
+        for (final r in annotation.rects) [r.left + bbLeft, r.top + bbBottom, r.right + bbLeft, r.bottom + bbBottom],
+      ];
+    case PdfTextAnnotation():
+      map['iconName'] = annotation.iconName;
+    case PdfFreeTextAnnotation():
+      map['textColor'] = annotation.textColor;
+      map['interiorColor'] = annotation.interiorColor;
+      map['borderWidth'] = annotation.borderWidth;
+      map['fontSize'] = annotation.fontSize;
+      map['fontFace'] = annotation.fontFace;
+      map['textAlign'] = annotation.textAlign.name;
+      map['textVerticalAlign'] = annotation.textVerticalAlign.name;
+      if (annotation.appearanceRuns case final runs?) {
+        map['appearanceRuns'] = [
+          for (final line in runs)
+            [
+              for (final run in line)
+                {
+                  'text': run.text,
+                  'x': run.x,
+                  'fontFace': run.fontFace,
+                  if (run.image case final img?)
+                    'image': {
+                      'width': img.width,
+                      'height': img.height,
+                      'scale': img.scale,
+                      // Copy into a plain Uint8List so UnmodifiableUint8ListView
+                      // (used by PdfFreeTextRunImage) is never passed as a Dart
+                      // wrapper object across postMessage in DDC/JS builds.
+                      'pixels': Uint8List.fromList(img.pixels),
+                      if (img.advance != null) 'advance': img.advance,
+                    },
+                },
+            ],
+        ];
+      }
+    case PdfShapeAnnotation():
+      map['borderWidth'] = annotation.borderWidth;
+      map['interiorColor'] = annotation.interiorColor;
+    case PdfInkAnnotation():
+      map['borderWidth'] = annotation.borderWidth;
+      map['strokes'] = [
+        for (final stroke in annotation.strokes)
+          [
+            for (final p in stroke) [p.x + bbLeft, p.y + bbBottom],
+          ],
+      ];
+    case PdfUnknownAnnotation():
+      throw UnsupportedError('Annotation subtype ${annotation.subtype.name} is not supported for editing.');
+  }
+  return map;
+}
+
+PdfAnnotation _annotationFromWasmMap(Map<Object?, dynamic> raw, double bbLeft, double bbBottom) {
+  final index = (raw['index'] as num).toInt();
+  final name = raw['name'] as String?;
+  final subtype = _wasmSubtypeFromPdfium((raw['subtype'] as num).toInt());
+  final rawRect = raw['rect'] as List?;
+  final rect = rawRect == null
+      ? null
+      : PdfRect(
+          (rawRect[0] as num).toDouble() - bbLeft,
+          (rawRect[1] as num).toDouble() - bbBottom,
+          (rawRect[2] as num).toDouble() - bbLeft,
+          (rawRect[3] as num).toDouble() - bbBottom,
+        );
+  final color = (raw['color'] as num?)?.toInt();
+  final flags = (raw['flags'] as num?)?.toInt() ?? PdfAnnotationFlags.none;
+  final title = raw['title'] as String?;
+  final content = raw['content'] as String?;
+  final subject = raw['subject'] as String?;
+  final modificationDate = PdfDateTime.fromPdfDateString(raw['modificationDate'] as String?);
+  final creationDate = PdfDateTime.fromPdfDateString(raw['creationDate'] as String?);
+
+  switch (subtype) {
+    case PdfAnnotationSubtype.highlight:
+    case PdfAnnotationSubtype.underline:
+    case PdfAnnotationSubtype.squiggly:
+    case PdfAnnotationSubtype.strikeOut:
+      final markupType = switch (subtype) {
+        PdfAnnotationSubtype.highlight => PdfTextMarkupType.highlight,
+        PdfAnnotationSubtype.underline => PdfTextMarkupType.underline,
+        PdfAnnotationSubtype.squiggly => PdfTextMarkupType.squiggly,
+        PdfAnnotationSubtype.strikeOut => PdfTextMarkupType.strikeOut,
+        _ => throw StateError('Unreachable'),
+      };
+      final rawRects = (raw['rects'] as List?) ?? const [];
+      final rects = [
+        for (final item in rawRects)
+          PdfRect(
+            ((item as List)[0] as num).toDouble() - bbLeft,
+            (item[1] as num).toDouble() - bbBottom,
+            (item[2] as num).toDouble() - bbLeft,
+            (item[3] as num).toDouble() - bbBottom,
+          ),
+      ];
+      return PdfTextMarkupAnnotation(
+        index: index,
+        name: name,
+        markupType: markupType,
+        rects: rects,
+        rect: rect ?? PdfRect.empty,
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+
+    case PdfAnnotationSubtype.text:
+      return PdfTextAnnotation(
+        index: index,
+        name: name,
+        rect: rect ?? PdfRect.empty,
+        iconName: raw['iconName'] as String?,
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+
+    case PdfAnnotationSubtype.freeText:
+      final rawRuns = raw['appearanceRuns'] as List?;
+      final appearanceRuns = rawRuns == null
+          ? null
+          : [
+              for (final line in rawRuns)
+                [
+                  for (final item in (line as List))
+                    PdfFreeTextRun(
+                      text: ((item as Map)['text'] as String?) ?? '',
+                      x: ((item['x'] as num?)?.toDouble()) ?? 0.0,
+                      fontFace: item['fontFace'] as String?,
+                      image: _freeTextRunImageFromWasmMap(item['image'] as Map<Object?, dynamic>?),
+                    ),
+                ],
+            ];
+      final textAlign = switch (raw['textAlign'] as String?) {
+        'center' => PdfTextAlignment.center,
+        'right' => PdfTextAlignment.right,
+        _ => PdfTextAlignment.left,
+      };
+      final textVerticalAlign = switch (raw['textVerticalAlign'] as String?) {
+        'middle' => PdfTextVerticalAlignment.middle,
+        'bottom' => PdfTextVerticalAlignment.bottom,
+        _ => PdfTextVerticalAlignment.top,
+      };
+      return PdfFreeTextAnnotation(
+        index: index,
+        name: name,
+        rect: rect ?? PdfRect.empty,
+        textColor: (raw['textColor'] as num?)?.toInt(),
+        interiorColor: (raw['interiorColor'] as num?)?.toInt(),
+        borderWidth: (raw['borderWidth'] as num?)?.toDouble() ?? 0.0,
+        fontSize: (raw['fontSize'] as num?)?.toDouble() ?? 12.0,
+        fontFace: raw['fontFace'] as String?,
+        textAlign: textAlign,
+        textVerticalAlign: textVerticalAlign,
+        appearanceRuns: appearanceRuns,
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+
+    case PdfAnnotationSubtype.square:
+    case PdfAnnotationSubtype.circle:
+      return PdfShapeAnnotation(
+        index: index,
+        name: name,
+        shapeType: subtype == PdfAnnotationSubtype.square
+            ? PdfShapeAnnotationType.square
+            : PdfShapeAnnotationType.circle,
+        rect: rect ?? PdfRect.empty,
+        borderWidth: (raw['borderWidth'] as num?)?.toDouble() ?? 1.0,
+        interiorColor: (raw['interiorColor'] as num?)?.toInt(),
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+
+    case PdfAnnotationSubtype.ink:
+      final rawStrokes = (raw['strokes'] as List?) ?? const [];
+      final strokes = [
+        for (final stroke in rawStrokes)
+          [
+            for (final pt in stroke as List)
+              PdfPoint(((pt as List)[0] as num).toDouble() - bbLeft, (pt[1] as num).toDouble() - bbBottom),
+          ],
+      ];
+      return PdfInkAnnotation(
+        index: index,
+        name: name,
+        strokes: strokes,
+        borderWidth: (raw['borderWidth'] as num?)?.toDouble() ?? 1.0,
+        rect: rect ?? PdfRect.empty,
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+
+    default:
+      return PdfUnknownAnnotation(
+        index: index,
+        name: name,
+        subtype: subtype,
+        rect: rect,
+        color: color,
+        flags: flags,
+        title: title,
+        content: content,
+        subject: subject,
+        modificationDate: modificationDate,
+        creationDate: creationDate,
+      );
+  }
+}
+
+PdfFreeTextRunImage? _freeTextRunImageFromWasmMap(Map<Object?, dynamic>? raw) {
+  if (raw == null) return null;
+  final width = (raw['width'] as num?)?.toInt();
+  final height = (raw['height'] as num?)?.toInt();
+  final scale = (raw['scale'] as num?)?.toDouble();
+  final rawPixels = raw['pixels'];
+  final Uint8List pixels;
+  if (rawPixels is Uint8List) {
+    pixels = rawPixels;
+  } else if (rawPixels is TypedData) {
+    pixels = Uint8List.fromList(rawPixels.buffer.asUint8List(rawPixels.offsetInBytes, rawPixels.lengthInBytes));
+  } else if (rawPixels is ByteBuffer) {
+    pixels = rawPixels.asUint8List();
+  } else {
+    return null;
+  }
+  if (width == null || height == null || scale == null) return null;
+  return PdfFreeTextRunImage(
+    width: width,
+    height: height,
+    scale: scale,
+    pixels: pixels,
+    advance: (raw['advance'] as num?)?.toDouble(),
+  );
+}
+
+PdfFormType _wasmFormTypeFromPdfium(int raw) => switch (raw) {
+  1 => PdfFormType.acroForm,
+  2 => PdfFormType.xfaFull,
+  3 => PdfFormType.xfaForeground,
+  _ => PdfFormType.none,
+};
+
+int _wasmFormFieldTypeToPdfium(PdfFormFieldType type) => switch (type) {
+  PdfFormFieldType.pushButton => 1,
+  PdfFormFieldType.checkBox => 2,
+  PdfFormFieldType.radioButton => 3,
+  PdfFormFieldType.comboBox => 4,
+  PdfFormFieldType.listBox => 5,
+  PdfFormFieldType.textField => 6,
+  PdfFormFieldType.signature => 7,
+  PdfFormFieldType.unknown => 0,
+};
+
+PdfFormFieldType _wasmFormFieldTypeFromPdfium(int raw) => switch (raw) {
+  1 => PdfFormFieldType.pushButton,
+  2 => PdfFormFieldType.checkBox,
+  3 => PdfFormFieldType.radioButton,
+  4 => PdfFormFieldType.comboBox,
+  5 => PdfFormFieldType.listBox,
+  6 => PdfFormFieldType.textField,
+  7 => PdfFormFieldType.signature,
+  _ => PdfFormFieldType.unknown,
+};
+
+void _validateEditableWasmFormField(PdfFormField field) {
+  if (field.annotationIndex < 0) {
+    throw RangeError.value(field.annotationIndex, 'annotationIndex', 'Must be non-negative.');
+  }
+  switch (field) {
+    case PdfTextFormField():
+    case PdfCheckBoxFormField():
+    case PdfRadioButtonFormField():
+      break;
+    case PdfComboBoxFormField():
+      if (field.selectedIndices.length > 1) {
+        throw ArgumentError.value(
+          field.selectedIndices,
+          'selectedIndices',
+          'Combo box supports at most one selected index.',
+        );
+      }
+      if (field.selectedIndices.isNotEmpty && field.selectedIndices.first < 0) {
+        throw RangeError.value(field.selectedIndices.first, 'selectedIndices', 'Option index must be non-negative.');
+      }
+    case PdfListBoxFormField():
+      for (final idx in field.selectedIndices) {
+        if (idx < 0) {
+          throw RangeError.value(idx, 'selectedIndices', 'Option index must be non-negative.');
+        }
+      }
+      if (field.selectedIndices.length > 1 && !field.isMultiSelect) {
+        throw ArgumentError.value(
+          field.selectedIndices,
+          'selectedIndices',
+          'Multiple selection is not enabled on this list box.',
+        );
+      }
+    case PdfPushButtonFormField():
+    case PdfSignatureFormField():
+    case PdfUnknownFormField():
+      throw UnsupportedError('Form field type ${field.type.name} is not editable.');
+  }
+}
+
+Map<String, dynamic> _formFieldToWasmMap(PdfFormField field) {
+  final map = <String, dynamic>{
+    'annotationIndex': field.annotationIndex,
+    'type': _wasmFormFieldTypeToPdfium(field.type),
+  };
+  switch (field) {
+    case PdfTextFormField():
+      map['value'] = field.value;
+    case PdfCheckBoxFormField():
+      map['isChecked'] = field.isChecked;
+    case PdfRadioButtonFormField():
+      map['isChecked'] = field.isChecked;
+    case PdfComboBoxFormField():
+      map['selectedIndices'] = field.selectedIndices;
+      map['value'] = field.value;
+    case PdfListBoxFormField():
+      map['selectedIndices'] = field.selectedIndices;
+    case PdfPushButtonFormField():
+    case PdfSignatureFormField():
+    case PdfUnknownFormField():
+      throw UnsupportedError('Form field type ${field.type.name} is not editable.');
+  }
+  return map;
+}
+
+PdfFormField _formFieldFromWasmMap(Map<Object?, dynamic> raw, double bbLeft, double bbBottom) {
+  final annotationIndex = (raw['annotationIndex'] as num).toInt();
+  final type = _wasmFormFieldTypeFromPdfium((raw['type'] as num?)?.toInt() ?? 0);
+  final name = (raw['name'] as String?) ?? '';
+  final alternateName = raw['alternateName'] as String?;
+  final rawRect = (raw['rect'] as List?)?.cast<num>();
+  final rect = rawRect != null && rawRect.length == 4
+      ? PdfRect(
+          rawRect[0].toDouble() - bbLeft,
+          rawRect[1].toDouble() - bbBottom,
+          rawRect[2].toDouble() - bbLeft,
+          rawRect[3].toDouble() - bbBottom,
+        )
+      : PdfRect.empty;
+  final flags = (raw['flags'] as num?)?.toInt() ?? 0;
+  final annotationFlags = (raw['annotationFlags'] as num?)?.toInt() ?? 0;
+  final controlIndex = (raw['controlIndex'] as num?)?.toInt() ?? 0;
+  final controlCount = (raw['controlCount'] as num?)?.toInt() ?? 1;
+
+  final rawActions = raw['actions'] as Map?;
+  final actions = rawActions == null
+      ? null
+      : PdfFormFieldActions(
+          keystrokeScript: rawActions['keystrokeScript'] as String?,
+          formatScript: rawActions['formatScript'] as String?,
+          validateScript: rawActions['validateScript'] as String?,
+          calculateScript: rawActions['calculateScript'] as String?,
+        );
+
+  switch (type) {
+    case PdfFormFieldType.textField:
+      return PdfTextFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+        value: (raw['value'] as String?) ?? '',
+      );
+    case PdfFormFieldType.checkBox:
+      return PdfCheckBoxFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+        isChecked: (raw['isChecked'] as bool?) ?? false,
+        exportValue: raw['exportValue'] as String?,
+      );
+    case PdfFormFieldType.radioButton:
+      return PdfRadioButtonFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+        isChecked: (raw['isChecked'] as bool?) ?? false,
+        exportValue: raw['exportValue'] as String?,
+      );
+    case PdfFormFieldType.comboBox:
+    case PdfFormFieldType.listBox:
+      final options = [
+        for (final o in (raw['options'] as List? ?? const []))
+          PdfFormFieldOption(
+            index: ((o as Map)['index'] as num).toInt(),
+            label: (o['label'] as String?) ?? '',
+            isSelected: (o['isSelected'] as bool?) ?? false,
+          ),
+      ];
+      final selectedIndices = [for (final idx in (raw['selectedIndices'] as List? ?? const [])) (idx as num).toInt()];
+      if (type == PdfFormFieldType.comboBox) {
+        return PdfComboBoxFormField(
+          annotationIndex: annotationIndex,
+          name: name,
+          alternateName: alternateName,
+          rect: rect,
+          flags: flags,
+          annotationFlags: annotationFlags,
+          controlIndex: controlIndex,
+          controlCount: controlCount,
+          actions: actions,
+          options: options,
+          selectedIndices: selectedIndices,
+          value: raw['value'] as String?,
+        );
+      }
+      return PdfListBoxFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+        options: options,
+        selectedIndices: selectedIndices,
+      );
+    case PdfFormFieldType.pushButton:
+      return PdfPushButtonFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+      );
+    case PdfFormFieldType.signature:
+      return PdfSignatureFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+      );
+    case PdfFormFieldType.unknown:
+      return PdfUnknownFormField(
+        annotationIndex: annotationIndex,
+        name: name,
+        alternateName: alternateName,
+        rect: rect,
+        flags: flags,
+        annotationFlags: annotationFlags,
+        controlIndex: controlIndex,
+        controlCount: controlCount,
+        actions: actions,
+      );
+  }
 }

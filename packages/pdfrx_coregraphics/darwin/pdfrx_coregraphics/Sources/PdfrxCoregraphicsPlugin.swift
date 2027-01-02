@@ -60,7 +60,8 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
       return
     }
     let methods = ["openDocument", "createNewDocument", "createDocumentFromJpegData", "renderPage",
-                   "loadPageText", "loadOutline", "loadPageLinks", "listPageImages", "decodePageImage"]
+                   "loadPageText", "loadOutline", "loadPageLinks", "listPageImages", "decodePageImage", "loadAnnotations", "addAnnotation",
+                   "updateAnnotation", "replaceAnnotation", "removeAnnotation", "loadFormFields", "updateFormField", "activateFormButton", "encodePdf"]
     guard methods.contains(call.method) else {
       result(FlutterMethodNotImplemented)
       return
@@ -109,6 +110,81 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
         result(["pixels": FlutterStandardTypedData(bytes: bytes), "format": format])
       } else {
         result(nil)
+      }
+    case "encodePdf":
+      guard let args = call.arguments as? [String: Any], let handle = args["handle"] as? NSNumber,
+            let document = documents[handle.int64Value] else {
+        result(FlutterError(code: "unknown-document", message: "Document is unavailable.", details: nil)); return
+      }
+      guard !document.isEncrypted else {
+        result(FlutterError(code: "unsupported", message: "Encoding encrypted documents is unsupported.", details: nil)); return
+      }
+      for index in 0..<document.pageCount {
+        if document.page(at: index)?.annotations.contains(where: { PdfAnnotationEditing.subtype($0) == "squiggly" }) == true {
+          result(FlutterError(code: "unsupported", message: "PDFKit cannot preserve Squiggly annotation geometry when saving.", details: nil)); return
+        }
+      }
+      guard let data = document.dataRepresentation() else {
+        result(FlutterError(code: "encode-failed", message: "PDFKit failed to encode the document.", details: nil)); return
+      }
+      result(FlutterStandardTypedData(bytes: data))
+    case "loadAnnotations", "addAnnotation", "updateAnnotation", "replaceAnnotation", "removeAnnotation":
+      guard let args = call.arguments as? [String: Any], let handle = args["handle"] as? NSNumber,
+            let pageIndex = args["pageIndex"] as? Int, let page = documents[handle.int64Value]?.page(at: pageIndex) else {
+        result(FlutterError(code: "unknown-page", message: "Page is unavailable.", details: nil)); return
+      }
+      do {
+        switch call.method {
+        case "loadAnnotations":
+          result(page.annotations.enumerated().map { PdfAnnotationEditing.read($0.element, index: $0.offset, page: page) })
+        case "removeAnnotation":
+          guard let index = args["index"] as? Int, page.annotations.indices.contains(index) else { result(false); return }
+          page.removeAnnotation(page.annotations[index])
+          result(true)
+        default:
+          guard let raw = args["annotation"] as? [String: Any] else {
+            throw PdfAnnotationEditing.Failure(code: "annotation-argument", message: "Missing annotation.")
+          }
+          let isIndexed = call.method == "updateAnnotation" || call.method == "replaceAnnotation"
+          if isIndexed, args["index"] as? Int == nil {
+            throw PdfAnnotationEditing.Failure(code: "annotation-index", message: "Missing annotation index.")
+          }
+          result(try PdfAnnotationEditing.write(
+            raw,
+            page: page,
+            index: isIndexed ? args["index"] as? Int : nil,
+            allowSubtypeChange: call.method == "replaceAnnotation"
+          ))
+        }
+      } catch let failure as PdfAnnotationEditing.Failure {
+        result(FlutterError(code: failure.code, message: failure.message, details: nil))
+      } catch {
+        result(FlutterError(code: "annotation-failed", message: String(describing: error), details: nil))
+      }
+    case "loadFormFields", "updateFormField", "activateFormButton":
+      guard let args = call.arguments as? [String: Any], let handle = args["handle"] as? NSNumber,
+            let pageIndex = args["pageIndex"] as? Int, let doc = documents[handle.int64Value],
+            let page = doc.page(at: pageIndex) else {
+        result(FlutterError(code: "unknown-page", message: "Page is unavailable.", details: nil)); return
+      }
+      do {
+        if call.method == "loadFormFields" {
+          result(PdfFormEditing.loadFields(page: page))
+        } else if call.method == "activateFormButton" {
+          guard let index = args["annotationIndex"] as? Int else {
+            throw PdfFormEditing.Failure(code: "form-index", message: "Missing annotation index.")
+          }
+          result(try PdfFormEditing.activateButton(annotationIndex: index, page: page, document: doc))
+        } else {
+          guard let raw = args["field"] as? [String: Any] else {
+            throw PdfFormEditing.Failure(code: "form-argument", message: "Missing form field.")
+          }
+          result(try PdfFormEditing.write(raw, page: page))
+        }
+      } catch let failure as PdfFormEditing.Failure {
+        result(FlutterError(code: failure.code, message: failure.message, details: nil))
+      } catch {
+        result(FlutterError(code: "form-failed", message: String(describing: error), details: nil))
       }
     case "loadPageText":
       loadPageText(arguments: call.arguments, cancellation: cancellation, result: result)
@@ -211,6 +287,7 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
     result([
       "handle": handle,
       "isEncrypted": pdfDocument.isEncrypted,
+      "formType": PdfFormEditing.formType(pdfDocument),
       "pages": pageInfos
     ])
   }
@@ -230,6 +307,7 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
     result([
       "handle": handle,
       "isEncrypted": false,
+      "formType": "none",
       "pages": []
     ])
   }
@@ -530,7 +608,8 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
       return
     }
 
-    result(parseCGOutlineNodes(first, document: document))
+    var visited = Set<CGPDFDictionaryRef>()
+    result(parseCGOutlineNodes(first, document: document, visited: &visited))
   }
 
   /// Loads page links using CoreGraphics PDF parsing and optional text-based auto-detection.
@@ -715,12 +794,17 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
   }
 
   /// Parses outline nodes using CoreGraphics for accurate destination data including zoom values.
-  private func parseCGOutlineNodes(_ outlineDict: CGPDFDictionaryRef, document: PDFDocument) -> [[String: Any]] {
+  private func parseCGOutlineNodes(
+    _ outlineDict: CGPDFDictionaryRef,
+    document: PDFDocument,
+    visited: inout Set<CGPDFDictionaryRef>
+  ) -> [[String: Any]] {
     var result: [[String: Any]] = []
     var currentDict: CGPDFDictionaryRef? = outlineDict
 
-    while let current = currentDict {
-      if let node = parseCGOutlineNode(current, document: document) {
+    // Guard against circular /Next or /First references in damaged or malicious PDFs.
+    while let current = currentDict, visited.insert(current).inserted {
+      if let node = parseCGOutlineNode(current, document: document, visited: &visited) {
         result.append(node)
       }
 
@@ -737,7 +821,11 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
   }
 
   /// Parses a single outline node from CoreGraphics dictionary.
-  private func parseCGOutlineNode(_ outlineDict: CGPDFDictionaryRef, document: PDFDocument) -> [String: Any]? {
+  private func parseCGOutlineNode(
+    _ outlineDict: CGPDFDictionaryRef,
+    document: PDFDocument,
+    visited: inout Set<CGPDFDictionaryRef>
+  ) -> [String: Any]? {
     // Extract title
     var titleString: CGPDFStringRef?
     let title: String
@@ -763,7 +851,7 @@ public class PdfrxCoregraphicsPlugin: NSObject, FlutterPlugin {
     // Extract children (First child)
     var firstChild: CGPDFDictionaryRef?
     if CGPDFDictionaryGetDictionary(outlineDict, "First", &firstChild), let first = firstChild {
-      node["children"] = parseCGOutlineNodes(first, document: document)
+      node["children"] = parseCGOutlineNodes(first, document: document, visited: &visited)
     }
     else {
       node["children"] = []

@@ -1,4 +1,8 @@
+import 'pdf_annotation.dart';
+import 'pdf_annotation_editor.dart';
 import 'pdf_document.dart';
+import 'pdf_form_editor.dart';
+import 'pdf_form_field.dart';
 import 'pdf_image.dart';
 import 'pdf_link.dart';
 import 'pdf_page.dart';
@@ -45,9 +49,42 @@ extension PdfPageProxyExtension on PdfPage {
 
 /// PDF page wrapper that renumbers the page number.
 class PdfPageRenumbered
-    implements PdfPageProxy, PdfPageSearchTextSource, PdfPageCancelableTextSource, PdfPageStructTreeSource {
+    implements
+        PdfPageProxy,
+        PdfPageSearchTextSource,
+        PdfPageCancelableTextSource,
+        PdfPageStructTreeSource,
+        PdfPageAnnotationEditor,
+        PdfPageFormEditor {
   PdfPageRenumbered(PdfPage basePage, {required this.pageNumber})
     : basePage = basePage.unwrapUntil((p) => p is! PdfPageRenumbered)!;
+
+  @override
+  Future<List<PdfFormField>> loadFormFields() => basePage.loadFormFields();
+
+  @override
+  Future<PdfFormField> updateFormField(PdfFormField field, {bool ignoreReadOnly = false}) =>
+      basePage.updateFormField(field, ignoreReadOnly: ignoreReadOnly);
+
+  @override
+  Future<PdfFormActionResult> activateFormButton(int annotationIndex) => basePage.activateFormButton(annotationIndex);
+
+  @override
+  Future<List<PdfAnnotation>> loadAnnotations() => basePage.loadAnnotations();
+
+  @override
+  Future<PdfAnnotation> addAnnotation(PdfAnnotation annotation) => basePage.addAnnotation(annotation);
+
+  @override
+  Future<PdfAnnotation> updateAnnotation(int index, PdfAnnotation annotation) =>
+      basePage.updateAnnotation(index, annotation);
+
+  @override
+  Future<PdfAnnotation> replaceAnnotation(int index, PdfAnnotation annotation) =>
+      basePage.replaceAnnotation(index, annotation);
+
+  @override
+  Future<bool> removeAnnotation(int index) => basePage.removeAnnotation(index);
 
   @override
   Future<PdfPageStructTree?> loadStructTree({PdfStructDetail detail = PdfStructDetail.textAndRects}) async {
@@ -131,8 +168,41 @@ class PdfPageRenumbered
 
 /// PDF page wrapper that applies an absolute rotation to the base page.
 class PdfPageRotated
-    implements PdfPageProxy, PdfPageSearchTextSource, PdfPageCancelableTextSource, PdfPageStructTreeSource {
+    implements
+        PdfPageProxy,
+        PdfPageSearchTextSource,
+        PdfPageCancelableTextSource,
+        PdfPageStructTreeSource,
+        PdfPageAnnotationEditor,
+        PdfPageFormEditor {
   PdfPageRotated(PdfPage basePage, this.rotation) : basePage = basePage.unwrapUntil((p) => p is! PdfPageRotated)!;
+
+  @override
+  Future<List<PdfFormField>> loadFormFields() => basePage.loadFormFields();
+
+  @override
+  Future<PdfFormField> updateFormField(PdfFormField field, {bool ignoreReadOnly = false}) =>
+      basePage.updateFormField(field, ignoreReadOnly: ignoreReadOnly);
+
+  @override
+  Future<PdfFormActionResult> activateFormButton(int annotationIndex) => basePage.activateFormButton(annotationIndex);
+
+  @override
+  Future<List<PdfAnnotation>> loadAnnotations() => basePage.loadAnnotations();
+
+  @override
+  Future<PdfAnnotation> addAnnotation(PdfAnnotation annotation) => basePage.addAnnotation(annotation);
+
+  @override
+  Future<PdfAnnotation> updateAnnotation(int index, PdfAnnotation annotation) =>
+      basePage.updateAnnotation(index, annotation);
+
+  @override
+  Future<PdfAnnotation> replaceAnnotation(int index, PdfAnnotation annotation) =>
+      basePage.replaceAnnotation(index, annotation);
+
+  @override
+  Future<bool> removeAnnotation(int index) => basePage.removeAnnotation(index);
 
   @override
   Future<PdfPageStructTree?> loadStructTree({PdfStructDetail detail = PdfStructDetail.textAndRects}) =>
